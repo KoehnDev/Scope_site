@@ -68,6 +68,8 @@ const $$ = (sel, root=document) => [...root.querySelectorAll(sel)];
 let cloudFormDirty=false;
 let cloudArchiveImportBusy=false;
 let cloudWorkspaceVerified=false;
+const verifiedWorkspaceCache=window.ScopeWorkspaceCache?.createStorage();
+let lastWorkspaceTransfer=null;
 const cloudJournalAvailable=Boolean(window.ScopeProjectJournal);
 const cloudJournal=cloudJournalAvailable?new ScopeProjectJournal.ProjectJournal({
   storage:ScopeProjectJournal.indexedDbJournal(),
@@ -93,7 +95,7 @@ function renderCloudSaveStatus(){
   }else if(cloudJournal?.ready&&cloudWorkspaceVerified&&!cloudWorkspacePromise){text='Project records synced';status='success';}
   else if(!cloudWorkspacePromise){text='Cloud workspace not verified';status='warning';}
   el.textContent=text;el.dataset.status=status;
-  el.title=drafts.length?drafts.map(d=>(d.project.projectName||d.project.id)+': '+(d.reason||'pending save')).join('\n')+'\nDo not clear browser data until cloud saves are confirmed.':'Project record synchronization only. Attachment uploads and shared settings have separate save results.';
+  el.title=drafts.length?drafts.map(d=>(d.project.projectName||d.project.id)+': '+(d.reason||'pending save')).join('\n')+'\nDo not clear browser data until cloud saves are confirmed.':'Project record synchronization only. Attachment uploads and shared settings have separate save results.'+(lastWorkspaceTransfer?' Last refresh: '+lastWorkspaceTransfer.downloaded+' downloaded, '+lastWorkspaceTransfer.reused+' reused, '+lastWorkspaceTransfer.directory+' verified.':'');
   if(retry){retry.classList.toggle('hidden',!company||!drafts.length);retry.disabled=Boolean(cloudJournal?.flushing||cloudArchiveImportBusy);}
   if(download){download.classList.toggle('hidden',!company||(!drafts.length&&!recoveryCopies.length));download.textContent=drafts.length?'Download drafts':'Download recovery copies';}
   if(review){review.classList.toggle('hidden',!company||!drafts.some(d=>d.conflict));review.disabled=Boolean(cloudArchiveImportBusy||cloudWorkspacePromise||cloudJournal?.flushing);}
@@ -1215,8 +1217,55 @@ async function loadCloudWorkspace(){
     if(cloudJournal.loadError)throw new Error('Could not open the local recovery journal.');
     await loadCloudSharedSettings();
     const profiles=await refreshCloudProfileCache();
-    const {data:rows,error}=await authClient.from('projects').select('id,family_id,owner_id,project_name,project_number,client_name,version_label,workflow_status,project_data,created_at,updated_at,deleted_at').order('updated_at',{ascending:false});
-    if(error)throw error;
+    const checkActor=()=>{if(state.user?.id!==actor)throw new Error('Account changed while loading cloud projects.');};
+    const metaColumns='id,family_id,owner_id,updated_at';
+    const fullColumns=metaColumns+',project_data';
+    // Keyset pagination avoids silently losing older records at the API row limit.
+    const directory=async()=>{
+      const result=[];let cursor=null;
+      for(;;){
+        checkActor();
+        let query=authClient.from('projects').select(metaColumns).order('id',{ascending:true}).limit(200);
+        if(cursor)query=query.gt('id',cursor);
+        const {data,error}=await query;if(error)throw error;
+        if(!data?.length)break;
+        result.push(...data);
+        const next=data[data.length-1].id;
+        if(!next||next===cursor)throw new Error('Project directory pagination did not advance.');
+        cursor=next;
+      }
+      return result;
+    };
+    const details=async ids=>{
+      const {data,error}=await authClient.from('projects').select(fullColumns).in('id',ids);
+      if(error)throw error;return data||[];
+    };
+    let cached=[];
+    if(verifiedWorkspaceCache)try{cached=await verifiedWorkspaceCache.read(actor);}catch(err){console.warn('Disposable project cache unavailable.',err);}
+    const profileById=new Map(profiles.map(p=>[p.id,p]));
+    const known=row=>{
+      const profile=profileById.get(row.owner_id);
+      if(!profile)return null;
+      const base=cloudJournal.base.get(JSON.stringify([ownerKey(profile.email),String(row.id)]));
+      if(!base||base.stamp!==row.updated_at)return null;
+      try{return {...row,project_data:JSON.parse(base.project)};}catch{return null;}
+    };
+    let rows;
+    if(window.ScopeWorkspaceCache){
+      const result=await ScopeWorkspaceCache.loadDelta({directory,details,cached,known,checkActor});
+      rows=result.rows;lastWorkspaceTransfer={directory:result.directoryCount,downloaded:result.downloaded,reused:result.reused};
+    }else{
+      // A missing optional optimization must never prevent cold recovery.
+      rows=[];const meta=await directory();
+      for(let i=0;i<meta.length;i+=20){
+        const batch=await details(meta.slice(i,i+20).map(r=>r.id));
+        if(batch.length!==meta.slice(i,i+20).length)throw new Error('Cloud projects changed during loading. Refresh Projects.');
+        rows.push(...batch);
+      }
+      lastWorkspaceTransfer={directory:meta.length,downloaded:rows.length,reused:0};
+    }
+    checkActor();
+    console.info('Scope Builder verified project refresh',lastWorkspaceTransfer);
     const grouped=new Map();
     (rows||[]).forEach(row=>{if(!grouped.has(row.owner_id))grouped.set(row.owner_id,[]);grouped.get(row.owner_id).push(row);});
     // Work on a separate snapshot until any legacy drafts have been journaled.
@@ -1273,6 +1322,9 @@ async function loadCloudWorkspace(){
     for(const profile of profiles)cloudJournal.remember(profile.email,data.projects[ownerKey(profile.email)]||[]);
     writeDataStore(data);
     cloudJournal.ready=true;cloudWorkspaceVerified=true;renderCloudSaveStatus();
+    // Cache only server-confirmed rows, not the merged workspace or drafts.
+    // A cache failure does not impair cloud recovery or editing.
+    if(verifiedWorkspaceCache)try{await verifiedWorkspaceCache.write(actor,rows);}catch(err){console.warn('Could not persist disposable verified project cache.',err);}
     // Missing browser-only files must not prevent the project list from loading.
     try{await migrateLocalAssetsToCloud();}
     catch(err){console.error("Non-fatal cloud asset migration failure.",err);}
@@ -1361,7 +1413,24 @@ function renderProjectRecoveryHistory(rows=[]){
       details.alternateCount+" alternate"+(details.alternateCount===1?"":"s"),
       details.enabledDivisions+" enabled division"+(details.enabledDivisions===1?"":"s")
     ];
-    statValues.forEach(value=>{const span=document.createElement("span");span.textContent=value;stats.appendChild(span);});
+    const showStats=values=>{stats.replaceChildren();values.forEach(value=>{const span=document.createElement("span");span.textContent=value;stats.appendChild(span);});};
+    if(row.snapshot_data)showStats(statValues);
+    else{
+      const inspect=document.createElement('button');inspect.type='button';inspect.className='btn btn-secondary btn-small';inspect.textContent='View details';
+      inspect.addEventListener('click',async()=>{
+        inspect.disabled=true;inspect.textContent='Loading…';
+        try{
+          const current=getCurrentProject();
+          if(!current||String(current.id)!==String(row.project_id))throw new Error('Project changed.');
+          const {data,error}=await authClient.from('project_recovery_snapshots').select('snapshot_data').eq('id',row.id).eq('project_id',current.id).single();
+          if(error)throw error;
+          if(!data?.snapshot_data)throw new Error('Recovery point unavailable.');
+          const d=recoverySnapshotDetails({...row,snapshot_data:data.snapshot_data});
+          showStats([d.basePrice?'Base Bid '+d.basePrice:'Base Bid not saved',d.alternateCount+' alternate'+(d.alternateCount===1?'':'s'),d.enabledDivisions+' enabled division'+(d.enabledDivisions===1?'':'s')]);
+        }catch(err){console.error('Recovery detail load failed.',err);inspect.disabled=false;inspect.textContent='Retry details';toast('Recovery details could not be loaded.');}
+      });
+      stats.appendChild(inspect);
+    }
     head.append(itemHead,title,sub,stats);
     const restore=document.createElement("button");
     restore.className="btn btn-secondary recovery-restore-btn";
@@ -1389,7 +1458,7 @@ async function openProjectRecoveryHistory(){
   try{
     const {data,error}=await authClient
       .from("project_recovery_snapshots")
-      .select("id,project_id,family_id,owner_id,action,project_name,project_number,client_name,version_label,workflow_status,snapshot_data,created_at")
+      .select("id,project_id,family_id,owner_id,action,project_name,project_number,client_name,version_label,workflow_status,created_at")
       .eq("project_id",p.id)
       .order("created_at",{ascending:false})
       .limit(10);
