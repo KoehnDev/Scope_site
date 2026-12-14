@@ -79,44 +79,58 @@
   };
   window.mergeCloudAndLocalProjects = mergeCloudAndLocalProjects;
 
-  // Only write projects that are actually newer than the cloud copy. This prevents
-  // dashboard refreshes from touching every database row and making stale cloud data
-  // appear newer solely because the database updated_at trigger ran.
+  // Ordinary editor saves are handled by the durable project journal.
+  // This compatibility route remains for explicit archive/import and pre-upgrade
+  // local cache recovery. Restrict reads to the supplied project IDs and require
+  // acknowledgement of each actual write. Preserve the prior timestamp and
+  // completeness rules, but don't overwrite a row that changes after our read.
   syncProjectsToCloudNow = async function(username, projects) {
     if (!authBackendConfigured || !authClient || !state.user || !username) return;
+    const actor=state.user.id;
     const ownerId = await resolveCloudOwnerId(username);
     if (!ownerId) throw new Error(`Could not resolve the cloud owner for ${username}.`);
-
-    const list = (projects || []).map(project => normalizeProject(project, username));
+    const list = (projects || []).map(project => normalizeProject(cloneJson(project), username));
     if (!list.length) return;
-
-    const { data: existingRows, error: readError } = await authClient
-      .from('projects')
-      .select('id,project_data')
-      .eq('owner_id', ownerId);
-    if (readError) throw readError;
-
-    const existingById = new Map((existingRows || []).map(row => [row.id, row]));
-    const rowsToWrite = [];
-
-    list.forEach(project => {
-      const existing = existingById.get(project.id);
-      if (!existing?.project_data) {
-        rowsToWrite.push(cloudProjectRow(project, ownerId, username));
-        return;
+    // Explicit operations must finish their own pending drafts before using the
+    // legacy compatibility path. During initial dashboard recovery the queue
+    // has not been opened for new edits yet.
+    if(cloudJournal?.ready&&!cloudWorkspacePromise){
+      await flushCloudProjectQueue(username,{requireConfirmed:true});
+    }
+    for(let offset=0;offset<list.length;offset+=30){
+      if(state.user?.id!==actor)throw new Error('Account changed during cloud synchronization.');
+      const batch=list.slice(offset,offset+30);
+      const {data:existingRows,error:readError}=await authClient.from('projects')
+        .select('id,project_data,updated_at').eq('owner_id',ownerId).in('id',batch.map(p=>p.id));
+      if(readError)throw readError;
+      const existingById=new Map((existingRows||[]).map(row=>[row.id,row]));
+      for(const project of batch){
+        if(state.user?.id!==actor)throw new Error('Account changed during cloud synchronization.');
+        if(cloudJournal?.forProject(username,project.id).length){
+          throw new Error('A retained project draft must be resolved before legacy synchronization.');
+        }
+        const existing=existingById.get(project.id);
+        const cloud=existing?.project_data?normalizeProject(cloneJson(existing.project_data),username):null;
+        if(cloud&&ScopeProjectJournal.stable(cloud)===ScopeProjectJournal.stable(project)){
+          recordCloudProjectConfirmation(username,project,existing.updated_at);continue;
+        }
+        const localTime=projectEditTime(project),cloudTime=projectEditTime(cloud);
+        if(cloud&&!(localTime>cloudTime||(localTime===cloudTime&&projectCompletenessScore(project)>projectCompletenessScore(cloud)))){
+          // Do not acknowledge an older/different local record as saved.
+          continue;
+        }
+        const row=cloudProjectRow(project,ownerId,username);
+        let result;
+        if(existing){
+          const {id,owner_id,...patch}=row;
+          result=await authClient.from('projects').update(patch).eq('owner_id',ownerId).eq('id',id).eq('updated_at',existing.updated_at).select('id,updated_at');
+        }else result=await authClient.from('projects').insert(row).select('id,updated_at');
+        if(result.error)throw result.error;
+        const saved=result.data?.find(r=>r.id===project.id&&r.updated_at);
+        if(!saved)throw new Error('Cloud version changed during synchronization. Refresh Projects before retrying.');
+        recordCloudProjectConfirmation(username,project,saved.updated_at);
       }
-
-      const cloud = normalizeProject({ ...existing.project_data, ownerUsername: username }, username);
-      const localTime = projectEditTime(project);
-      const cloudTime = projectEditTime(cloud);
-      const localIsNewer = localTime > cloudTime;
-      const sameTimeButMoreComplete = localTime === cloudTime && projectCompletenessScore(project) > projectCompletenessScore(cloud);
-      if (localIsNewer || sameTimeButMoreComplete) rowsToWrite.push(cloudProjectRow(project, ownerId, username));
-    });
-
-    if (!rowsToWrite.length) return;
-    const { error } = await authClient.from('projects').upsert(rowsToWrite, { onConflict: 'id' });
-    if (error) throw error;
+    }
   };
   window.syncProjectsToCloudNow = syncProjectsToCloudNow;
 
@@ -152,6 +166,8 @@
   importKoehnProjectArchive = async function(file) {
     if (!file) return;
     try {
+      if(!cloudProjectEditingReady(state.user?.username))return;
+      if(cloudJournal?.ready)await flushCloudProjectQueue(undefined,{requireConfirmed:true});
       const payload = await readKoehnArchiveFile(file);
       const originalOwner = String(payload.ownerUsername || '');
       let targetOwner = state.user.username;
@@ -174,6 +190,8 @@
       let existing = getProjectsForUser(targetOwner, { includeDeleted: true });
       const collision = existing.some(project => (project.familyId || project.id) === familyId);
       if (collision && !confirm('This project already exists in the workspace. Replace the existing copy with the archived copy?')) return;
+      // Ensure a confirmed cloud base is available before deleting existing assets.
+      // The archive's stored proposal data is upgraded by normalizeProject.
       if (collision) {
         existing = existing.filter(project => (project.familyId || project.id) !== familyId);
         await deleteFamilyQuoteAssets(familyId);
@@ -234,6 +252,9 @@
       return toast('You can only archive your own projects.');
     }
 
+    if(!cloudProjectEditingReady(ownerUsername))return;
+    try{if(cloudJournal?.ready)await flushCloudProjectQueue(ownerUsername,{requireConfirmed:true});}
+    catch(error){return toast(error.message||'Project saves pending; archive paused.');}
     let all = getProjectsForUser(ownerUsername, { includeDeleted: true });
     let family = all.filter(project => (project.familyId || project.id) === familyId);
     if (!family.length) return toast('Project not found.');
