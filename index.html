@@ -58,7 +58,10 @@
         </div>
       </div>
       <div class="topbar-actions">
-        <span id="saveStatus" class="save-status">All changes saved</span>
+        <span id="saveStatus" class="save-status"></span>
+        <span id="cloudSyncStatus" class="save-status cloud-save-status" data-status="pending" role="status" aria-live="polite">Checking cloud projects…</span>
+        <button id="cloudSyncRetry" class="btn btn-secondary btn-small hidden" type="button">Retry saves</button>
+        <button id="cloudSyncDownload" class="btn btn-secondary btn-small hidden" type="button">Download drafts</button>
         <button id="backToDashboard" class="btn btn-ghost hidden">Projects</button>
         <button id="exportPdfBtn" class="btn btn-primary hidden">Export PDF</button>
         <button id="adminPanelBtn" class="btn btn-secondary hidden">Admin</button>
@@ -646,7 +649,8 @@
       document.write('<scr' + 'ipt src="https://unpkg.com/@supabase/supabase-js@2"></scr' + 'ipt>');
     }
   </script>
-  <script src="app.js?v=20261214-2"></script>
-  <script src="proposal-alt-theme.js?v=20261102-4"></script>
+  <script src="project-cloud-journal.js?v=20261214-1"></script>
+  <script src="app.js?v=20261214-3"></script>
+  <script src="proposal-alt-theme.js?v=20261214-1"></script>
 </body>
 </html>
