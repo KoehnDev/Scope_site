@@ -137,7 +137,7 @@
   async function cloudFamilyRows(ownerUsername, familyId) {
     if (!authBackendConfigured || !authClient || !state.user) return [];
     const ownerId = await resolveCloudOwnerId(ownerUsername);
-    if (!ownerId) return [];
+    if (!ownerId) throw new Error('The archive owner could not be verified.');
     const { data, error } = await authClient
       .from('projects')
       .select('id,family_id,owner_id,project_data,updated_at')
@@ -154,97 +154,108 @@
     for (const expected of expectedProjects) {
       const row = byId.get(expected.id);
       if (!row?.project_data) throw new Error(`Cloud restore verification failed for ${expected.projectName || 'project'}.`);
-      const cloud = normalizeProject({ ...row.project_data, ownerUsername }, ownerUsername);
-      const expectedTime = projectEditTime(expected);
-      const cloudTime = projectEditTime(cloud);
-      if (cloudTime < expectedTime || projectCompletenessScore(cloud) < projectCompletenessScore(expected)) {
-        throw new Error(`Cloud restore verification found an incomplete copy of ${expected.projectName || 'project'}.`);
+      const cloud = normalizeProject({ ...cloneJson(row.project_data), ownerUsername }, ownerUsername);
+      const desired=normalizeProject({...cloneJson(expected),ownerUsername},ownerUsername);
+      if(ScopeProjectJournal.stable(cloud)!==ScopeProjectJournal.stable(desired)){
+        throw new Error(`Cloud restore verification found a different copy of ${expected.projectName || 'project'}. Keep the original archive and retry.`);
       }
     }
+    return rows;
   }
 
   importKoehnProjectArchive = async function(file) {
-    if (!file) return;
+    if (!file || cloudArchiveImportBusy) return;
+    if(!cloudProjectEditingReady(state.user?.username))return;
+    const actor=state.user.id;
+    cloudArchiveImportBusy=true;renderCloudSaveStatus();
     try {
-      if(!cloudProjectEditingReady(state.user?.username))return;
-      if(cloudJournal?.ready)await flushCloudProjectQueue(undefined,{requireConfirmed:true});
+      // Wait only for the request already running. Unrelated retained drafts
+      // are not a reason to prevent a deliberate archive import.
+      if(cloudJournal.flushing)await cloudJournal.flushing;
+      await cloudJournal.io;
+      if(state.user?.id!==actor)throw new Error('Account changed during archive import.');
       const payload = await readKoehnArchiveFile(file);
       const originalOwner = String(payload.ownerUsername || '');
       let targetOwner = state.user.username;
-      if (isAdmin() && originalOwner && getUserRecord(originalOwner)) targetOwner = originalOwner;
-
-      // Treat the imported archive as the authoritative current copy. Giving every
-      // restored version a fresh edit timestamp prevents an older cloud row from
-      // replacing the restored scope, alternates, or pricing on the next refresh.
-      const restoredAt = nowIso();
-      const incoming = payload.projects.map(raw => normalizeProject({
-        ...raw,
-        ownerUsername: targetOwner,
-        archived: false,
-        updatedAt: restoredAt
-      }, targetOwner));
-
-      const familyId = incoming[0]?.familyId || incoming[0]?.id;
-      if (!familyId) throw new Error('Archive has no project family ID.');
-
-      let existing = getProjectsForUser(targetOwner, { includeDeleted: true });
-      const collision = existing.some(project => (project.familyId || project.id) === familyId);
-      if (collision && !confirm('This project already exists in the workspace. Replace the existing copy with the archived copy?')) return;
-      // Ensure a confirmed cloud base is available before deleting existing assets.
-      // The archive's stored proposal data is upgraded by normalizeProject.
-      if (collision) {
-        existing = existing.filter(project => (project.familyId || project.id) !== familyId);
-        // Keep existing cloud attachments until the restored record and all
-        // replacement uploads have been verified. Unreferenced files can be
-        // reviewed later; do not remove the only working copy during import.
+      if (isAdmin() && originalOwner && getUserRecord(originalOwner)?.authProvider==='supabase') targetOwner = originalOwner;
+      if(!payload.projects.length)throw new Error('This archive contains no project records.');
+      const familyId=String(payload.familyId||payload.projects[0]?.familyId||payload.projects[0]?.id||'');
+      if(!familyId)throw new Error('Archive has no project family ID.');
+      const restoredAt=nowIso();
+      const incoming=payload.projects.map(raw=>{
+        if(!raw?.id)throw new Error('Archive contains a project revision without an ID.');
+        if(raw.familyId&&String(raw.familyId)!==familyId)throw new Error('Archive contains inconsistent project family IDs.');
+        return normalizeProject({...cloneJson(raw),familyId,ownerUsername:targetOwner,archived:false,
+          updatedAt:restoredAt},targetOwner);
+      });
+      const incomingIds=new Set(incoming.map(p=>String(p.id)));
+      if(incomingIds.size!==incoming.length)throw new Error('Archive contains duplicate revision IDs.');
+      const ownerId=await resolveCloudOwnerId(targetOwner);
+      if(!ownerId)throw new Error('Archive owner could not be verified.');
+      // An explicit import must obtain the current server row/version, even
+      // if the same ID has an old, conflicted, or missing local baseline.
+      const rows=await cloudFamilyRows(targetOwner,familyId);
+      if(state.user?.id!==actor)throw new Error('Account changed during archive import.');
+      const local=getProjectsForUser(targetOwner,{includeDeleted:true});
+      const priorDrafts=cloudJournal.entries(targetOwner).filter(d=>incomingIds.has(String(d.project.id))).map(cloneJson);
+      const different=priorDrafts.filter(d=>!incoming.some(p=>cloudJournal.archiveDraftMatches(targetOwner,p,d)));
+      const existing=rows.length||local.some(p=>(p.familyId||p.id)===familyId)||priorDrafts.length;
+      if(existing){
+        let message='This archive matches an existing project or retained draft. Restore the archived versions using the latest verified cloud records? Existing revisions not included in the archive will be preserved.';
+        if(different.length)message+='\n\n'+different.length+' different local draft(s) will be kept as downloadable recovery copies after the archive is confirmed. They will not be uploaded over the restored project.';
+        if(!confirm(message))return;
       }
 
       (payload.termsAndConditions || []).forEach(term => {
         if (term?.id && !getDisclaimers().some(disclaimer => disclaimer.id === term.id)) {
-          const allTerms = getDisclaimers();
-          allTerms.push(term);
-          saveDisclaimers(allTerms);
+          const allTerms = getDisclaimers();allTerms.push(term);saveDisclaimers(allTerms);
         }
       });
-
-      const nextProjects = [...incoming, ...existing];
-      saveProjectsForUser(targetOwner, nextProjects);
-
-      // Do not leave restoration to the normal debounce. Persist the complete project
-      // family first so employee accounts immediately have the same cloud copy Admin sees.
-      const syncKey = ownerKey(targetOwner);
-      clearTimeout(cloudProjectSyncTimers.get(syncKey));
-      cloudProjectSyncTimers.delete(syncKey);
-      if (authBackendConfigured && authClient) {
-        await flushCloudProjectQueue(targetOwner,{requireConfirmed:true});
-        await verifyCloudImport(targetOwner, familyId, incoming);
+      // The user-selected file, not the ordinary autosave journal, is the
+      // durable recovery source for this operation. Conditional server writes
+      // protect changes made since the fresh read above.
+      await cloudJournal.restoreArchiveRecords(targetOwner,incoming,rows);
+      const confirmedRows=await verifyCloudImport(targetOwner,familyId,incoming);
+      // Restore only the archive's attachments. Unrelated queued project
+      // conflicts must not block their upload; the family is confirmed above.
+      for(const asset of payload.assets||[]){
+        if(!asset?.key||!asset?.data)continue;
+        const record={key:asset.key,familyId:asset.familyId||familyId,quoteId:asset.quoteId,
+          divisionId:asset.divisionId,assetType:asset.assetType,pageIndex:asset.pageIndex,
+          name:asset.name,mime:asset.mime||'image/webp',blob:base64ToBlob(asset.data,asset.mime||'image/webp'),
+          width:asset.width,height:asset.height,createdAt:asset.createdAt||nowIso()};
+        if(String(record.familyId)!==familyId)throw new Error('Archive contains an attachment belonging to a different project family.');
+        await putQuoteAssetLocal(record);
+        const uploaded=await uploadQuoteAssetToCloud(record,{skipProjectSync:true,archiveOwner:targetOwner});
+        if(!uploaded)throw new Error('An archive attachment was not confirmed by Supabase. Keep the original archive and retry.');
       }
-
-      for (const asset of payload.assets || []) {
-        if (!asset?.key || !asset?.data) continue;
-        await putQuoteAsset({
-          key: asset.key,
-          familyId: asset.familyId || familyId,
-          quoteId: asset.quoteId,
-          divisionId: asset.divisionId,
-          assetType: asset.assetType,
-          pageIndex: asset.pageIndex,
-          name: asset.name,
-          mime: asset.mime || 'image/webp',
-          blob: base64ToBlob(asset.data, asset.mime || 'image/webp'),
-          width: asset.width,
-          height: asset.height,
-          createdAt: asset.createdAt || nowIso()
-        });
+      if(state.user?.id!==actor)throw new Error('Account changed during archive import.');
+      // Verify again after uploads; do not clear the retained draft before
+      // both project records and the archived attachments have succeeded.
+      const finalRows=await verifyCloudImport(targetOwner,familyId,incoming);
+      await cloudJournal.completeArchiveRestore(targetOwner,incoming,priorDrafts);
+      const data=readDataStore(),key=ownerKey(targetOwner);
+      const other=(data.projects[key]||[]).filter(p=>(p.familyId||p.id)!==familyId);
+      const confirmed=(finalRows||confirmedRows).map(row=>{
+        const project=normalizeProject({...cloneJson(row.project_data),ownerUsername:targetOwner},targetOwner);
+        recordCloudProjectConfirmation(targetOwner,project,row.updated_at);
+        return project;
+      });
+      // Preserve cloud revisions that the older file did not contain and
+      // never delete unrelated projects or queued drafts.
+      data.projects[key]=cloudJournal.overlay(targetOwner,[...confirmed,...other]);
+      cloudJournal.remember(targetOwner,data.projects[key]);
+      writeDataStore(data);
+      state.dashboardMode='active';refreshDashboardNav();renderProjects();
+      toast('Imported '+(payload.projectName||'project')+' — project records and archive uploads confirmed.');
+    }catch(error){
+      console.error('Project archive import failed.',error);
+      toast(error?.message||'Could not import that .koehn archive. Keep the original file.');
+    }finally{
+      cloudArchiveImportBusy=false;renderCloudSaveStatus();
+      if(state.user?.id===actor&&cloudJournal?.ready){
+        for(const owner of new Set(cloudJournal.entries().map(d=>d.owner)))scheduleCloudProjectSync(owner);
       }
-
-      state.dashboardMode = 'active';
-      refreshDashboardNav();
-      renderProjects();
-      toast(`Imported ${payload.projectName || 'project'} with full scope and pricing restored.`);
-    } catch (error) {
-      console.error('Project archive import failed.', error);
-      toast(error?.message || 'Could not import that .koehn archive.');
     }
   };
   window.importKoehnProjectArchive = importKoehnProjectArchive;
