@@ -186,6 +186,7 @@
         if(!raw?.id)throw new Error('Archive contains a project revision without an ID.');
         if(raw.familyId&&String(raw.familyId)!==familyId)throw new Error('Archive contains inconsistent project family IDs.');
         return normalizeProject({...cloneJson(raw),familyId,ownerUsername:targetOwner,archived:false,
+          archivedAt:null,archivedBy:null,archiveTombstone:false,archiveRestoredAt:restoredAt,
           updatedAt:restoredAt},targetOwner);
       });
       const incomingIds=new Set(incoming.map(p=>String(p.id)));
@@ -269,27 +270,21 @@
     try{if(cloudJournal?.ready)await flushCloudProjectQueue(ownerUsername,{requireConfirmed:true});}
     catch(error){return toast(error.message||'Project saves pending; archive paused.');}
     let all = getProjectsForUser(ownerUsername, { includeDeleted: true });
-    let family = all.filter(project => (project.familyId || project.id) === familyId);
+    let family = all.filter(project => (project.familyId || project.id) === familyId&&!project.archived);
     if (!family.length) return toast('Project not found.');
 
-    // Before packaging, merge in any newer cloud copy using the proposal's own
-    // updatedAt value. This ensures the archive contains the most complete scope.
-    try {
-      const rows = await cloudFamilyRows(ownerUsername, familyId);
-      if (rows.length) {
-        family = mergeCloudAndLocalProjects(family, rows, ownerUsername);
-        const familyIds = new Set(family.map(project => project.id));
-        all = [
-          ...family,
-          ...all.filter(project => !familyIds.has(project.id) && (project.familyId || project.id) !== familyId)
-        ];
-      }
-    } catch (error) {
-      console.warn('Could not refresh the project family from cloud before archiving.', error);
-    }
+    // Obtain current authoritative records. Fail closed if the family cannot
+    // be verified; never export a stale copy and then hide newer work.
+    let rows;
+    try{
+      rows=await cloudFamilyRows(ownerUsername,familyId);
+      family=rows.filter(row=>row.project_data&&!row.project_data.archived)
+        .map(row=>normalizeProject({...cloneJson(row.project_data),ownerUsername},ownerUsername));
+      if(!family.length)return toast('Project is already archived or no longer available.');
+    }catch(error){return toast(error.message||'Cloud project could not be verified. Archive paused.');}
 
     const latest = [...family].sort((a, b) => (b.version || 0) - (a.version || 0))[0];
-    const ok = confirm(`Archive ${latest.projectName || 'this project'}?\n\nA .koehn archive file will download, then this project and its kickoff assets will be removed from the active workspace. Import the .koehn file later to restore it.`);
+    const ok = confirm(`Archive ${latest.projectName || 'this project'}?\n\nA .koehn archive file will download. The project will be hidden from the active workspace while its archive markers and attachments remain protected in Supabase. Import the file to restore it.`);
     if (!ok) return;
 
     const menuBtn = $(`[data-archive-family="${CSS.escape(familyId)}"]`);
@@ -329,7 +324,7 @@
         .filter(Boolean);
       const payload = {
         schema: 'koehn-project-archive',
-        version: 2,
+        version: 3,
         createdAt: nowIso(),
         ownerUsername,
         projectName: latest.projectName || 'Project',
@@ -348,26 +343,27 @@
       const fileName = `${safeFilePart(latest.projectNumber || latest.projectName || 'Project')}_${safeFilePart(latest.projectName || 'Archive')}.koehn`;
       downloadBlob(archiveBlob, fileName);
 
-      // Assets are safely inside the archive before anything is removed.
-      await deleteFamilyQuoteAssets(familyId);
-      if (authBackendConfigured && authClient) {
-        await deleteCloudProjectFamily(ownerUsername, familyId);
-        const remainingCloudRows = await cloudFamilyRows(ownerUsername, familyId);
-        if (remainingCloudRows.length) throw new Error('The archive downloaded, but the cloud project could not be removed. The local project was kept for safety.');
-      }
-
-      const remainingProjects = all.filter(project => (project.familyId || project.id) !== familyId);
-      saveProjectsForUser(ownerUsername, remainingProjects);
-      const syncKey = ownerKey(ownerUsername);
-      clearTimeout(cloudProjectSyncTimers.get(syncKey));
-      cloudProjectSyncTimers.delete(syncKey);
-      if (authBackendConfigured && authClient) {
-        await flushCloudProjectQueue(ownerUsername,{requireConfirmed:true});
-      }
+      // Keep durable cloud tombstones and attachments. The same version
+      // check used by ordinary saves protects edits made during packaging.
+      const archivedAt=nowIso();
+      const tombstones=family.map(project=>normalizeProject({...cloneJson(project),
+        archived:true,archivedAt,archivedBy:state.user.username,archiveTombstone:true,
+        archiveRestoredAt:null,accepted:false,acceptedAt:null,updatedAt:archivedAt
+      },ownerUsername));
+      await cloudJournal.restoreArchiveRecords(ownerUsername,tombstones,rows);
+      const confirmedRows=await verifyCloudImport(ownerUsername,familyId,tombstones);
+      const data=readDataStore(),key=ownerKey(ownerUsername);
+      const other=(data.projects[key]||[]).filter(p=>(p.familyId||p.id)!==familyId);
+      const confirmed=confirmedRows.map(row=>{
+        const project=normalizeProject({...cloneJson(row.project_data),ownerUsername},ownerUsername);
+        recordCloudProjectConfirmation(ownerUsername,project,row.updated_at);return project;
+      });
+      data.projects[key]=cloudJournal.overlay(ownerUsername,[...confirmed,...other]);
+      cloudJournal.remember(ownerUsername,data.projects[key]);writeDataStore(data);
 
       refreshDashboardNav();
       renderProjects();
-      toast(`Archived to ${fileName}.`);
+      toast(`Archived to ${fileName}. Cloud archive marker confirmed.`);
     } catch (error) {
       console.error('Project archive failed.', error);
       toast(error?.message || 'Could not create the project archive.');
