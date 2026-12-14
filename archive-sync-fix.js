@@ -181,6 +181,28 @@
       if(!payload.projects.length)throw new Error('This archive contains no project records.');
       const familyId=String(payload.familyId||payload.projects[0]?.familyId||payload.projects[0]?.id||'');
       if(!familyId)throw new Error('Archive has no project family ID.');
+      // IDs are globally unique, not scoped to an estimator. For an admin,
+      // verify ownership of every existing revision directly from Supabase,
+      // regardless of the older archive's owner label.
+      const archiveIds=payload.projects.map(p=>String(p?.id||'')).filter(Boolean);
+      if(archiveIds.length!==payload.projects.length)throw new Error('Archive contains a revision without an ID.');
+      const identityRows=[];
+      for(let offset=0;offset<archiveIds.length;offset+=30){
+        const {data,error}=await authClient.from('projects').select('id,family_id,owner_id').in('id',archiveIds.slice(offset,offset+30));
+        if(error)throw error;identityRows.push(...(data||[]));
+      }
+      const ownerIds=new Set(identityRows.map(r=>r.owner_id));
+      if(ownerIds.size>1||identityRows.some(r=>String(r.family_id||r.id)!==familyId))throw new Error('Archive IDs match different cloud project families or owners. Nothing was restored.');
+      if(ownerIds.size===1){
+        const actualId=[...ownerIds][0],intendedId=await resolveCloudOwnerId(targetOwner);
+        if(actualId!==intendedId){
+          if(!isAdmin())throw new Error('This archive belongs to a different cloud owner. Ask an administrator to restore it.');
+          const actual=getAllUsers().find(u=>u.id===actualId&&u.authProvider==='supabase');
+          if(!actual)throw new Error('Existing project owner could not be verified. Refresh Projects before importing.');
+          if(!confirm('This archive matches a project owned by '+actual.username+'. Restore it to that existing owner? Ownership will not change. You can open it from All User Proposals.'))return;
+          targetOwner=actual.username;
+        }
+      }
       const restoredAt=nowIso();
       const incoming=payload.projects.map(raw=>{
         if(!raw?.id)throw new Error('Archive contains a project revision without an ID.');
@@ -198,7 +220,10 @@
       const rows=await cloudFamilyRows(targetOwner,familyId);
       if(state.user?.id!==actor)throw new Error('Account changed during archive import.');
       const local=getProjectsForUser(targetOwner,{includeDeleted:true});
-      const priorDrafts=cloudJournal.entries(targetOwner).filter(d=>incomingIds.has(String(d.project.id))).map(cloneJson);
+      // An earlier failed import may have queued this same globally unique
+      // ID under the wrong owner. Preserve those drafts too, but do not
+      // replay them over the confirmed original owner's project.
+      const priorDrafts=cloudJournal.entries().filter(d=>incomingIds.has(String(d.project.id))&&(isAdmin()||ownerKey(d.owner)===ownerKey(targetOwner))).map(cloneJson);
       const different=priorDrafts.filter(d=>!incoming.some(p=>cloudJournal.archiveDraftMatches(targetOwner,p,d)));
       const existing=rows.length||local.some(p=>(p.familyId||p.id)===familyId)||priorDrafts.length;
       if(existing){
@@ -246,9 +271,24 @@
       // never delete unrelated projects or queued drafts.
       data.projects[key]=cloudJournal.overlay(targetOwner,[...confirmed,...other]);
       cloudJournal.remember(targetOwner,data.projects[key]);
+      if(isAdmin()){
+        // Remove wrong-owner cached duplicates of the same global IDs only
+        // after the correct owner's rows and attachments are confirmed.
+        for(const [otherOwner,projects] of Object.entries(data.projects||{})){
+          if(otherOwner===key)continue;
+          const wrong=(projects||[]).filter(p=>incomingIds.has(String(p.id)));
+          if(!wrong.length)continue;
+          for(const p of wrong)cloudJournal.forgetFamily(otherOwner,p.familyId||p.id,[p]);
+          data.projects[otherOwner]=(projects||[]).filter(p=>!incomingIds.has(String(p.id)));
+          cloudJournal.remember(otherOwner,data.projects[otherOwner]);
+        }
+      }
       writeDataStore(data);
-      state.dashboardMode='active';refreshDashboardNav();renderProjects();
-      toast('Imported '+(payload.projectName||'project')+' — project records and archive uploads confirmed.');
+      const otherOwner=ownerKey(targetOwner)!==ownerKey(state.user.username);
+      state.dashboardMode=otherOwner?'admin':'active';
+      if(otherOwner){const filter=document.getElementById('adminUserFilter');if(filter)filter.value=targetOwner;state.adminUserFilter=targetOwner;}
+      refreshDashboardNav();renderProjects();
+      toast('Imported '+(payload.projectName||'project')+' — project records and archive uploads confirmed.'+(otherOwner?' Open it under All User Proposals.':''));
     }catch(error){
       console.error('Project archive import failed.',error);
       toast(error?.message||'Could not import that .koehn archive. Keep the original file.');
