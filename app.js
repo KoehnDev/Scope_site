@@ -1588,7 +1588,7 @@ function saveKickoffFamilyData(kickoff){
   const copy=cloneJson(kickoff||{});
   // No edit means no timestamp change and no cloud sync. Keep the existing
   // revision family propagation for genuine kickoff edits.
-  if(JSON.stringify(copy)===JSON.stringify(current.kickoff||{}))return current;
+  if(all.filter(p=>(p.familyId||p.id)===familyId).every(p=>p.accepted&&p.acceptedAt&&JSON.stringify(copy)===JSON.stringify(p.kickoff||{})))return current;
   const updated=all.map(p=>(p.familyId||p.id)===familyId?{...p,kickoff:cloneJson(copy),accepted:true,acceptedAt:p.acceptedAt||current.acceptedAt||nowIso(),updatedAt:nowIso()}:p);
   saveProjectsForUser(owner,updated);
   return normalizeProject(updated.find(p=>p.id===state.currentKickoffProjectId)||updated.find(p=>(p.familyId||p.id)===familyId),owner);
