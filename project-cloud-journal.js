@@ -43,6 +43,9 @@
       if(!stamp||!project?.id)return;
       this.base.set(projectKey(owner,project.id),{stamp,project:stable(this.normalize(clone(project),owner))});
     }
+    forgetFamily(owner,familyId,projects){
+      for(const p of projects||[])if((p.familyId||p.id)===familyId)this.base.delete(projectKey(owner,p.id));
+    }
     persist(d){
       const copy=clone(d);
       this.io=this.io.then(()=>this.storage.put(copy)).catch(err=>{this.storageError=true;console.error('Pending project could not be saved to browser recovery storage.',err);this.changed();});
@@ -62,11 +65,19 @@
         if(old.get(id)===fingerprint)continue;
         const known=this.base.get(projectKey(owner,id));
         const prior=this.forProject(owner,id);
-        if(prior.length>1||prior.some(d=>d.conflict))continue; // never replace a conflicting draft
+        if(prior.length>1||prior.some(d=>d.conflict)){
+          // Do not overwrite a retained conflicting draft. If the open editor
+          // receives another edit, preserve it separately for manual recovery.
+          if(!prior.some(d=>stable(d.project)===fingerprint)){
+            const conflict={key:this.makeId(),actor:this.actor,owner,project:clone(project),baseKind:'unknown',baseStamp:null,generation:1,conflict:true,reason:'Additional edit while a cloud conflict is unresolved.'};
+            this.drafts.set(conflict.key,conflict);this.persist(conflict);
+          }
+          continue;
+        }
         const previous=prior[0];
         if(!previous&&known?.project===fingerprint)continue;
         const d={key:previous?.key||this.makeId(),actor:this.actor,owner,project:clone(project),
-          baseKind:previous?.baseKind||(known?'existing':old.has(id)?'unknown':'new'),
+          baseKind:previous?.baseKind||(known&&old.get(id)===known.project?'existing':known||old.has(id)?'unknown':'new'),
           baseStamp:previous?.baseStamp??known?.stamp??null,
           generation:(previous?.generation||0)+1,conflict:false,reason:''};
         this.drafts.set(d.key,d);this.persist(d);
@@ -77,6 +88,7 @@
     // change the expected base stamp on an outstanding edit.
     async reconcile(owner,rows){
       const byId=new Map((rows||[]).map(r=>[String(r.id),r]));
+      for(const k of this.base.keys()){const [who,id]=JSON.parse(k);if(who===ownerKey(owner)&&!byId.has(id))this.base.delete(k);}
       for(const r of rows||[])if(r.project_data)this.noteCloud(owner,r.project_data,r.updated_at);
       for(const d of this.entries(owner)){
         const row=byId.get(String(d.project.id));
@@ -105,6 +117,7 @@
           const d=this.drafts.get(original.key);
           if(!d||d.conflict)continue;
           await this.io; // durable draft first, then cloud request
+          if(this.actor!==actor)break;
           try{
             const result=await this.transport.write(clone(d));
             if(this.actor!==actor)break;
