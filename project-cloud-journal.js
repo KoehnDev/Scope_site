@@ -87,6 +87,24 @@
       }
       return confirmed;
     }
+    // Explicit "use cloud" resolution: preserve every pending local draft
+    // separately before removing it from the active queue. No cloud write.
+    async retainConflictFamily(owner,familyId){
+      if(this.flushing)await this.flushing;
+      await this.io;
+      const drafts=this.entries(owner).filter(d=>String(d.project.familyId||d.project.id)===String(familyId));
+      for(const d of drafts){
+        const copy={...clone(d),key:this.makeId(),generation:1,superseded:true,
+          reason:'Retained when user chose the verified cloud version. Not queued for automatic upload.'};
+        await this.storage.put(copy);
+        this.drafts.set(copy.key,copy);
+        // Storage must acknowledge removal before clearing the in-memory draft.
+        await this.storage.remove(d.key,d.generation);
+        this.drafts.delete(d.key);
+      }
+      this.changed();
+      return drafts.length;
+    }
     forProject(owner,id){return this.entries(owner).filter(d=>String(d.project.id)===String(id));}
     hasConflict(owner,id){return this.forProject(owner,id).some(d=>d.conflict);}
     hasRecoveredDraft(owner,id){return this.forProject(owner,id).some(d=>d.writer!==this.writer);}
