@@ -115,8 +115,8 @@ function initializeScopeFontColorControls(root=document){
   $$('.scope-font-color',root).forEach(input=>{
     if(input.dataset.scopeColorReady==='true')return;
     input.dataset.scopeColorReady='true';
-    const host=input.closest('.division-card, .alternate-scope-card, .text-section-card');
-    const editor=()=>host?.querySelector('.rich-division-editor, .rich-alternate-editor, .rich-closeout-editor')||null;
+    const host=input.closest('.division-card, .alternate-scope-card, .text-section-card, .kickoff-division-card');
+    const editor=()=>host?.querySelector('.rich-division-editor, .rich-alternate-editor, .rich-closeout-editor, .kickoff-rich-editor')||null;
     const wrapper=document.createElement('span');
     wrapper.className='scope-color-control';
     const apply=document.createElement('button');
@@ -186,7 +186,7 @@ function sanitizeScopeHtml(html="") {
     if(tag==="b"||tag==="strong")wrappers.push("b");
     if(tag==="i"||tag==="em")wrappers.push("i");
     if(tag==="u")wrappers.push("u");
-    if(tag==="s"||tag==="strike")wrappers.push("s");
+    if(tag==="s"||tag==="strike"||tag==="del")wrappers.push("s");
     if(tag==="font")color=normalizeScopeTextColor(node.getAttribute("color")||"");
     if(tag==="span"){
       const st=(node.getAttribute("style")||"").toLowerCase();
@@ -1932,20 +1932,40 @@ async function copyKickoffProposalReference(card){
   const number=card.dataset.kickoffProposalReference||'';
   const text=proposalDivisionReferenceText(p,number),html=proposalDivisionReferenceHtml(p,number);
   if(!number||!text)return toast('Select a proposal division with scope text first.');
-  try{
-    if(navigator.clipboard?.write&&window.ClipboardItem&&html){
+  if(navigator.clipboard?.write&&window.ClipboardItem&&html){
+    try{
       const item=new ClipboardItem({'text/plain':new Blob([text],{type:'text/plain'}),'text/html':new Blob([html],{type:'text/html'})});
       await navigator.clipboard.write([item]);
-    }else await navigator.clipboard.writeText(text);
-    toast('Proposal text copied with formatting.');
-  }catch{
-    const preview=card.querySelector('[data-kickoff-proposal-reference-text]');
-    if(preview){
-      const range=document.createRange();range.selectNodeContents(preview);const sel=getSelection();sel.removeAllRanges();sel.addRange(range);
-      try{document.execCommand('copy');sel.removeAllRanges();toast('Proposal text copied.');return;}catch{}
-    }
-    toast('Select the proposal text and copy it manually.');
+      toast('Proposal text copied with formatting.');return;
+    }catch{}
   }
+  // Try a native rich-text copy before falling back to plain text.
+  const preview=card.querySelector('[data-kickoff-proposal-reference-text]');
+  if(preview){
+    const sel=window.getSelection();
+    if(sel){
+      const previous=Array.from({length:sel.rangeCount},(_,i)=>sel.getRangeAt(i).cloneRange());
+      const range=document.createRange();range.selectNodeContents(preview);
+      const setRichClipboard=event=>{
+        if(!event.clipboardData)return;
+        event.clipboardData.setData('text/plain',text);
+        event.clipboardData.setData('text/html',html);
+        event.preventDefault();
+      };
+      try{
+        sel.removeAllRanges();sel.addRange(range);
+        document.addEventListener('copy',setRichClipboard);
+        if(document.execCommand('copy')){toast('Proposal text copied with formatting.');return;}
+      }catch{}finally{
+        document.removeEventListener('copy',setRichClipboard);
+        sel.removeAllRanges();previous.forEach(saved=>{try{sel.addRange(saved);}catch{}});
+      }
+    }
+  }
+  try{
+    if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(text);toast('Proposal text copied as plain text; formatting is unavailable in this browser.');return;}
+  }catch{}
+  toast('Select the proposal text and copy it manually.');
 }
 function proposalDivisionBudget(p,n){
   const advanced=String(p.summary?.divisionCosts?.[n]?.amount||"").trim(); if(advanced)return advanced;
@@ -2180,8 +2200,11 @@ async function removeKickoffDivision(id){
   renderKickoffDivisions();renderKickoffPageOrder();scheduleKickoffPdfPreview(250);
 }
 function kickoffFormatSelection(editor,command){
-  if(!editor)return;editor.focus();document.execCommand(command,false,null);
-  collectKickoffDivisionsFromDom();scheduleKickoffPdfPreview(350);
+  if(!editor||editor.getAttribute('contenteditable')==='false')return;
+  editor.focus();
+  try{document.execCommand('styleWithCSS',false,false);}catch{}
+  document.execCommand(command,false,null);
+  editor.dispatchEvent(new Event('input',{bubbles:true}));
 }
 function renderKickoffDivisions(){
   const list=$("#kickoffDivisionList"), empty=$("#kickoffDivisionEmpty"); if(!list)return;
@@ -2206,7 +2229,7 @@ function renderKickoffDivisions(){
       <label>Email:<input type="email" data-kickoff-division-field="email" value="${esc(d.email||'')}" placeholder="Email address" /></label>
     </div>
     <div class="kickoff-division-card-body">
-      <div class="kickoff-notes-toolbar"><button class="scope-format-btn" data-kickoff-format="bold" type="button"><strong>B</strong></button><button class="scope-format-btn" data-kickoff-format="italic" type="button"><em>I</em></button><button class="scope-format-btn" data-kickoff-format="underline" type="button"><span class="format-u">U</span></button><button class="scope-format-btn kickoff-image-btn" data-kickoff-paste-image type="button">Paste Screenshot</button><button class="scope-format-btn kickoff-image-btn" data-kickoff-add-image type="button">Upload Image</button><span class="kickoff-image-hint">Images stay inline with the division notes.</span><input class="hidden" data-kickoff-image-input type="file" accept="image/*"></div>
+      <div class="kickoff-notes-toolbar" role="toolbar" aria-label="Kickoff notes formatting"><button class="scope-format-btn" data-kickoff-format="bold" type="button" title="Bold (Ctrl+B)" aria-label="Bold"><strong>B</strong></button><button class="scope-format-btn" data-kickoff-format="italic" type="button" title="Italic (Ctrl+I)" aria-label="Italic"><em>I</em></button><button class="scope-format-btn" data-kickoff-format="underline" type="button" title="Underline (Ctrl+U)" aria-label="Underline"><span class="format-u">U</span></button><button class="scope-format-btn" data-kickoff-format="strikeThrough" type="button" title="Strikethrough" aria-label="Strikethrough"><span class="format-s">S</span></button><input type="color" class="scope-font-color" value="#1c1e20" title="Font color" aria-label="Font color"><button class="scope-format-btn kickoff-image-btn" data-kickoff-paste-image type="button">Paste Screenshot</button><button class="scope-format-btn kickoff-image-btn" data-kickoff-add-image type="button">Upload Image</button><span class="kickoff-image-hint">Images stay inline with the division notes.</span><input class="hidden" data-kickoff-image-input type="file" accept="image/*"></div>
       <div class="kickoff-rich-editor" contenteditable="true" data-placeholder="Kickoff scope, coordination notes, quote clarifications, missed items, schedule notes…">${sanitizeScopeHtml(d.notesHtml||"")}</div>
       <div class="kickoff-proposal-reference hidden" data-kickoff-proposal-reference-panel>
         <div class="kickoff-proposal-reference-head">
@@ -2263,7 +2286,11 @@ function renderKickoffDivisions(){
     try{const key=await saveKickoffInlineImage(file,card.dataset.kickoffDivisionId);insertKickoffImageMarker(editor,key,editor._kickoffInsertRange||kickoffEditorRange(editor));await hydrateKickoffInlineImages(editor);collectKickoffDivisionsFromDom();scheduleKickoffPdfPreview(250);toast('Image added to kickoff division.');}catch(err){toast(err?.message||'Could not add that image.');}
     editor._kickoffInsertRange=null;
   }));
-  $$('[data-kickoff-format]',list).forEach(b=>b.addEventListener('click',()=>kickoffFormatSelection(b.closest('.kickoff-division-card')?.querySelector('.kickoff-rich-editor'),b.dataset.kickoffFormat)));
+  $$('[data-kickoff-format]',list).forEach(b=>{
+    b.addEventListener('mousedown',e=>e.preventDefault());
+    b.addEventListener('click',()=>kickoffFormatSelection(b.closest('.kickoff-division-card')?.querySelector('.kickoff-rich-editor'),b.dataset.kickoffFormat));
+  });
+  initializeScopeFontColorControls(list);
   $$('input[data-kickoff-division-field]',list).forEach(el=>{
     const scheduleDivisionSave=()=>{clearTimeout(state.kickoffSaveTimer);state.kickoffSaveTimer=setTimeout(()=>{collectKickoffDivisionsFromDom();scheduleKickoffPdfPreview(650);},300);};
     const field=el.dataset.kickoffDivisionField;
@@ -3425,8 +3452,8 @@ function kickoffContentBlocksFromHtml(html=""){
   const safe=sanitizeScopeHtml(html||'');const root=document.createElement('div');root.innerHTML=safe;
   const blocks=[];let line=[];
   const flush=(forceBlank=false)=>{if(line.length){blocks.push({type:'line',runs:line});line=[];}else if(forceBlank)blocks.push({type:'line',runs:[]});};
-  const addText=(value,style)=>{String(value||'').split(/\n/).forEach((part,i)=>{if(i)flush(true);if(part)line.push({text:part,bold:Boolean(style.bold),italic:Boolean(style.italic),underline:Boolean(style.underline)});});};
-  const walk=(node,style={bold:false,italic:false,underline:false})=>{
+  const addText=(value,style)=>{String(value||'').split(/\n/).forEach((part,i)=>{if(i)flush(true);if(part)line.push({text:part,bold:Boolean(style.bold),italic:Boolean(style.italic),underline:Boolean(style.underline),strike:Boolean(style.strike),color:normalizeScopeTextColor(style.color||'')});});};
+  const walk=(node,style={bold:false,italic:false,underline:false,strike:false,color:''})=>{
     if(node.nodeType===Node.TEXT_NODE){addText(node.nodeValue,style);return;}if(node.nodeType!==Node.ELEMENT_NODE)return;
     const tag=node.tagName.toLowerCase();
     if(tag==='br'){flush(true);return;}
@@ -3436,6 +3463,8 @@ function kickoffContentBlocksFromHtml(html=""){
       return;
     }
     const next={...style};if(tag==='b'||tag==='strong')next.bold=true;if(tag==='i'||tag==='em')next.italic=true;if(tag==='u')next.underline=true;
+    if(tag==='s'||tag==='strike'||tag==='del')next.strike=true;
+    if(tag==='span'){const parsed=normalizeScopeTextColor(node.style?.color||'');if(parsed)next.color=parsed;}
     if(tag==='div'||tag==='p'){
       if(line.length)flush(false);
       const before=blocks.length;[...node.childNodes].forEach(ch=>walk(ch,next));
@@ -3447,7 +3476,7 @@ function kickoffContentBlocksFromHtml(html=""){
   [...root.childNodes].forEach(ch=>walk(ch));if(line.length)flush(false);
   const merged=blocks.map(block=>{
     if(block.type!=='line')return block;
-    const out=[];(block.runs||[]).forEach(run=>{if(!run.text)return;const prev=out[out.length-1];if(prev&&prev.bold===run.bold&&prev.italic===run.italic&&prev.underline===run.underline)prev.text+=run.text;else out.push({...run});});
+    const out=[];(block.runs||[]).forEach(run=>{if(!run.text)return;const prev=out[out.length-1];if(prev&&prev.bold===run.bold&&prev.italic===run.italic&&prev.underline===run.underline&&prev.strike===run.strike&&prev.color===run.color)prev.text+=run.text;else out.push({...run});});
     if(out.length)out[0].text=out[0].text.replace(/^\s+/,'');if(out.length)out[out.length-1].text=out[out.length-1].text.replace(/\s+$/,'');return {type:'line',runs:out.filter(r=>r.text)};
   });
   while(merged.length&&merged[0].type==='line'&&!merged[0].runs.some(x=>x.text.trim()))merged.shift();
@@ -3583,7 +3612,14 @@ async function buildKickoffPdf(options={}){
     tokens.forEach(add);push();return lines.length?lines:[[]];
   }
   function drawKickoffRunLine(runs,x,y){
-    let cx=x;(runs||[]).forEach(run=>{doc.setFont('helvetica',kickoffRunStyle(run));doc.setFontSize(12);doc.setTextColor(...text);doc.text(run.text,cx,y);const w=doc.getTextWidth(run.text);if(run.underline&&run.text.trim()){doc.setDrawColor(...text);doc.setLineWidth(.008);doc.line(cx,y+.025,cx+w,y+.025);}cx+=w;});
+    let cx=x;(runs||[]).forEach(run=>{
+      const runColor=run.color?hexToRgb(run.color):text;
+      doc.setFont('helvetica',kickoffRunStyle(run));doc.setFontSize(12);doc.setTextColor(...runColor);doc.text(run.text,cx,y);
+      const w=doc.getTextWidth(run.text);
+      if(run.underline&&w){doc.setDrawColor(...runColor);doc.setLineWidth(.008);doc.line(cx,y+.025,cx+w,y+.025);}
+      if(run.strike&&w){doc.setDrawColor(...runColor);doc.setLineWidth(.008);doc.line(cx,y-(12/72)*.27,cx+w,y-(12/72)*.27);}
+      cx+=w;
+    });
   }
   async function drawDivisionNotes(d){
     let dy=drawDivisionHeader(d);const blocks=kickoffContentBlocksFromHtml(d.notesHtml||'');
