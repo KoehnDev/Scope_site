@@ -12,7 +12,7 @@ async function run(api,archiveSource){
   const project=(id,familyId,scope)=>({id,familyId,ownerUsername:owner,scope,updatedAt:'2024-01-01T00:00:00Z',archived:false,projectDataVersion:1});
   const normalize=(p,o)=>({...p,ownerUsername:o,archived:Boolean(p.archived),projectDataVersion:Math.max(1,p.projectDataVersion||0)});
   const row=(p,stamp)=>({id:p.id,family_id:p.familyId,owner_id:'owner-id',project_data:clone(p),updated_at:stamp});
-  const makeEnv=async({server=[],local=[],drafts=[],failAsset=false,changeAfterRead=false}={})=>{
+  const makeEnv=async({server=[],local=[],drafts=[],failAsset=false,changeAfterRead=false,admin=false}={})=>{
     const cloud=new Map(server.map(r=>[r.id,clone(r)])),disk=new Map();let ids=0,stamps=0,requests=[],notices=[],prompts=[],uploads=[],cacheWrites=0,verified=0;
     const storage={list:async a=>[...disk.values()].filter(d=>d.actor===a).map(clone),put:async d=>disk.set(d.key,clone(d)),remove:async(key,gen)=>{if(disk.get(key)?.generation===gen)disk.delete(key);}};
     const journal=new ProjectJournal({storage,normalize,makeId:()=> 'draft-'+(++ids),transport:{async write(d){
@@ -20,15 +20,15 @@ async function run(api,archiveSource){
       if(changeAfterRead){changeAfterRead=false;const existing=cloud.get(d.project.id);if(existing){existing.updated_at='concurrent';existing.project_data.scope='other-device change';}}
       const existing=cloud.get(d.project.id);
       if((d.baseKind==='existing'&&existing?.updated_at!==d.baseStamp)||(d.baseKind==='new'&&existing))return {reason:'Concurrent cloud change — retained archive'};
-      const stamp='saved-'+(++stamps);cloud.set(d.project.id,row(d.project,stamp));return {stamp};
+      const stamp='saved-'+(++stamps);cloud.set(d.project.id,{...row(d.project,stamp),owner_id:d.owner===owner?'owner-id':'employee-id'});return {stamp};
     }}});
     await journal.prepare(actor);await journal.reconcile(owner,server);journal.remember(owner,local);journal.ready=true;
     for(const d of drafts)journal.retainLegacy(owner,d,'prior retained conflict');await journal.io;
     const state={user:{id:actor,username:owner},dashboardMode:'active'},data={projects:{[owner]:clone(local)}};
     const env={cloudProjectEditingReady:()=>true,state,cloudJournal:journal,renderCloudSaveStatus:()=>{},
       authClient:{from:()=>({select:()=>({in:async(_key,ids)=>({data:[...cloud.values()].filter(r=>ids.includes(r.id)).map(clone),error:null})})})},
-      readKoehnArchiveFile:async file=>clone(file),isAdmin:()=>false,getUserRecord:()=>null,getAllUsers:()=>[],nowIso:()=> '2026-12-14T15:00:00Z',normalizeProject:normalize,cloneJson:clone,
-      resolveCloudOwnerId:async()=> 'owner-id',cloudFamilyRows:async(o,f)=>[...cloud.values()].filter(r=>r.family_id===f).map(clone),
+      readKoehnArchiveFile:async file=>clone(file),isAdmin:()=>admin,getUserRecord:()=>null,getAllUsers:()=>[{id:'employee-id',username:'employee@example.invalid',authProvider:'supabase'}],document:{getElementById:()=>({value:''})},nowIso:()=> '2026-12-14T15:00:00Z',normalizeProject:normalize,cloneJson:clone,
+      resolveCloudOwnerId:async o=>o===owner?'owner-id':'employee-id',cloudFamilyRows:async(o,f)=>[...cloud.values()].filter(r=>r.family_id===f&&r.owner_id===(o===owner?'owner-id':'employee-id')).map(clone),
       getProjectsForUser:()=>clone(data.projects[owner]||[]),confirm:msg=>{prompts.push(msg);return true;},getDisclaimers:()=>[],saveDisclaimers:()=>{},
       verifyCloudImport:async(o,f,expected)=>{verified++;const rows=[...cloud.values()].filter(r=>r.family_id===f);for(const p of expected){assert(stable(normalize(clone(rows.find(r=>r.id===p.id)?.project_data),o))===stable(normalize(clone(p),o)),'readback mismatch');}return rows.map(clone);},
       base64ToBlob:()=>({size:1}),putQuoteAssetLocal:async()=>{},uploadQuoteAssetToCloud:async(record,opts)=>{uploads.push({record,opts});return !failAsset;},
@@ -69,7 +69,22 @@ async function run(api,archiveSource){
   await e.call(file([original]));
   assert(e.cloud.get('a').project_data.scope==='other-device change'&&e.journal.forProject(owner,'a').length===1,'concurrent change overwritten or draft lost');
   assert(!e.notices.some(s=>s.includes('uploads confirmed')),'failed conditional restore reported success');
-  return 'PASS: old archived project reimport, unrelated conflict isolation, matching draft resolution, distinct draft preservation, newer revision preservation, attachment failure retention, and concurrent-write protection';
+  // Admin imports an older archive whose actual owner is another estimator.
+  const employee='employee@example.invalid';
+  const owned={...original,ownerUsername:employee,archived:true,archiveTombstone:true};
+  e=await makeEnv({admin:true,server:[{...row(owned,'employee-token'),owner_id:'employee-id'}],local:[original],drafts:[original]});
+  await e.call(file([original]));
+  assert(e.requests.length===1&&e.requests[0].kind==='existing'&&e.requests[0].stamp==='employee-token','wrong-owner archive was not restored with original owner token');
+  assert(e.cloud.get('a').owner_id==='employee-id'&&!e.cloud.get('a').project_data.archived,'original owner lost or archive not activated');
+  assert(e.data.projects[employee].some(p=>p.id==='a')&&!e.data.projects[owner].some(p=>p.id==='a'),'wrong-owner local copy not removed');
+  assert(e.prompts.some(s=>s.includes('Ownership will not change')),'owner correction not disclosed');
+  assert(e.journal.forProject(owner,'a').length===0,'wrong-owner draft not resolved');
+  // Explicit conflict resolution must preserve the draft, without any write.
+  e=await makeEnv({drafts:[original,unrelated]});
+  await e.journal.retainConflictFamily(owner,'a');
+  assert(e.requests.length===0&&e.journal.forProject(owner,'a').length===0&&e.journal.recoveryCopies().some(d=>d.project.id==='a'),'cloud-copy resolution did not preserve draft');
+  assert(e.journal.forProject(owner,'u').length===1,'unrelated conflict was cleared');
+  return 'PASS: legacy archive restoration, wrong-owner identity resolution, retained conflicts, newer revisions, attachment failure, concurrent-write protection and non-destructive cloud-copy recovery';
 }
 
 run(api,fs.readFileSync(path.join(__dirname,'..','archive-sync-fix.js'),'utf8')).then(console.log).catch(e=>{console.error(e);process.exitCode=1;});
