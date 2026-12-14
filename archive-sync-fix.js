@@ -216,7 +216,7 @@
       clearTimeout(cloudProjectSyncTimers.get(syncKey));
       cloudProjectSyncTimers.delete(syncKey);
       if (authBackendConfigured && authClient) {
-        await syncProjectsToCloudNow(targetOwner, nextProjects);
+        await flushCloudProjectQueue(targetOwner,{requireConfirmed:true});
         await verifyCloudImport(targetOwner, familyId, incoming);
       }
 
@@ -287,8 +287,10 @@
     try {
       const allAssets = await getFamilyQuoteAssets(familyId);
       const referencedKeys = new Set();
-      (latest.kickoff?.quotes || []).forEach(quote => (quote.pages || []).forEach(key => referencedKeys.add(key)));
-      (latest.kickoff?.divisions || []).forEach(division => kickoffImageKeysFromHtml(division.notesHtml || '').forEach(key => referencedKeys.add(key)));
+      for(const version of family){
+        (version.kickoff?.quotes||[]).forEach(quote=>(quote.pages||[]).forEach(key=>referencedKeys.add(key)));
+        (version.kickoff?.divisions||[]).forEach(division=>kickoffImageKeysFromHtml(division.notesHtml||'').forEach(key=>referencedKeys.add(key)));
+      }
       const assets = allAssets.filter(asset => referencedKeys.has(asset.key));
       const foundKeys=new Set(assets.filter(asset=>asset.blob).map(asset=>asset.key));
       if([...referencedKeys].some(key=>!foundKeys.has(key)))throw new Error('Archive paused: one or more referenced attachments could not be downloaded. No cloud project data was removed.');
@@ -348,8 +350,8 @@
       const syncKey = ownerKey(ownerUsername);
       clearTimeout(cloudProjectSyncTimers.get(syncKey));
       cloudProjectSyncTimers.delete(syncKey);
-      if (authBackendConfigured && authClient && remainingProjects.length) {
-        await syncProjectsToCloudNow(ownerUsername, remainingProjects);
+      if (authBackendConfigured && authClient) {
+        await flushCloudProjectQueue(ownerUsername,{requireConfirmed:true});
       }
 
       refreshDashboardNav();
