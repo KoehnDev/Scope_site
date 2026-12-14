@@ -194,7 +194,9 @@
       // The archive's stored proposal data is upgraded by normalizeProject.
       if (collision) {
         existing = existing.filter(project => (project.familyId || project.id) !== familyId);
-        await deleteFamilyQuoteAssets(familyId);
+        // Keep existing cloud attachments until the restored record and all
+        // replacement uploads have been verified. Unreferenced files can be
+        // reviewed later; do not remove the only working copy during import.
       }
 
       (payload.termsAndConditions || []).forEach(term => {
@@ -288,6 +290,8 @@
       (latest.kickoff?.quotes || []).forEach(quote => (quote.pages || []).forEach(key => referencedKeys.add(key)));
       (latest.kickoff?.divisions || []).forEach(division => kickoffImageKeysFromHtml(division.notesHtml || '').forEach(key => referencedKeys.add(key)));
       const assets = allAssets.filter(asset => referencedKeys.has(asset.key));
+      const foundKeys=new Set(assets.filter(asset=>asset.blob).map(asset=>asset.key));
+      if([...referencedKeys].some(key=>!foundKeys.has(key)))throw new Error('Archive paused: one or more referenced attachments could not be downloaded. No cloud project data was removed.');
       const packedAssets = [];
 
       for (const asset of assets) {
