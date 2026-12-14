@@ -1,4 +1,11 @@
 (() => {
+  // Journal-based builds implement archive tombstones and visibility in the
+  // core + archive-sync-fix. Do not replace their conditional save/import
+  // handlers with legacy owner-wide upserts, regardless of script load order.
+  if(window.ScopeProjectJournal){
+    window.__scopeArchiveTombstoneVersion='journal-native';
+    return;
+  }
   // Durable archive tombstones for Scope Site.
   //
   // Older archive behavior removed a project locally and attempted to delete the
