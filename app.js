@@ -65,6 +65,72 @@ let workspaceLocalCacheNoticeShown = false;
 const state = { user: null, currentProjectId: null, currentProjectOwner: null, editorReady: false, currentKickoffProjectId: null, currentKickoffOwner: null, currentKickoffTab: "info", kickoffQuoteTargetDivisionId: null, kickoffSaveTimer: null, kickoffPreviewTimer: null, kickoffPreviewToken: 0, kickoffPreviewRendering: false, kickoffPreviewPending: false, kickoffPreviewBlobUrl: null, authMode: "login", saveTimer: null, previewOpen: true, previewLastEditAt: 0, previewIdleMs: 1200, previewRenderTimer: null, previewRenderToken: 0, previewRendering: false, previewPending: false, previewBlobUrl: null, adminDisclaimerId: null, dashboardMode: "active", adminUserFilter: "all" };
 const $ = (sel, root=document) => root.querySelector(sel);
 const $$ = (sel, root=document) => [...root.querySelectorAll(sel)];
+let cloudFormDirty=false;
+let cloudWorkspaceVerified=false;
+const cloudJournalAvailable=Boolean(window.ScopeProjectJournal);
+const cloudJournal=cloudJournalAvailable?new ScopeProjectJournal.ProjectJournal({
+  storage:ScopeProjectJournal.indexedDbJournal(),
+  transport:ScopeProjectJournal.projectTransport({client:()=>authClient,ownerId:resolveCloudOwnerId,rowFor:cloudProjectRow,normalize:normalizeProject,activeActor:()=>state.user?.id||''}),
+  makeId:()=>uid(),normalize:normalizeProject,changed:renderCloudSaveStatus
+}):null;
+function renderCloudSaveStatus(){
+  const el=$("#cloudSyncStatus"),retry=$("#cloudSyncRetry"),download=$("#cloudSyncDownload");
+  if(!el)return;
+  const company=Boolean(authBackendConfigured&&state.user);
+  const drafts=cloudJournal?.actor===state.user?.id?cloudJournal.entries():[];
+  let text='Checking cloud projects…',status='pending';
+  if(!company){text='Cloud not connected';status='warning';}
+  else if(!cloudJournalAvailable||cloudJournal?.loadError){text='Recovery storage unavailable — editing paused';status='error';}
+  else if(drafts.some(d=>d.conflict)){text='Cloud conflict — draft retained';status='error';}
+  else if(cloudFormDirty||drafts.length||cloudJournal?.flushing){
+    if(cloudJournal?.storageError){text='Recovery storage failed — do not close';status='error';}
+    else if(navigator.onLine===false){text='Offline — project changes pending';status='warning';}
+    else if(cloudJournal?.flushing||cloudFormDirty){text='Saving project changes…';status='pending';}
+    else{text='Project changes pending cloud save';status='warning';}
+  }else if(cloudJournal?.ready&&cloudWorkspaceVerified&&!cloudWorkspacePromise){text='Project changes synced';status='success';}
+  else if(!cloudWorkspacePromise){text='Cloud workspace not verified';status='warning';}
+  el.textContent=text;el.dataset.status=status;
+  el.title=drafts.length?drafts.length+' pending project draft(s). Do not clear browser data until cloud saves are confirmed.':'Project record synchronization only. Attachment uploads and shared settings have separate save results.';
+  if(retry){retry.classList.toggle('hidden',!company||!drafts.length);retry.disabled=Boolean(cloudJournal?.flushing);}
+  if(download)download.classList.toggle('hidden',!company||!drafts.length);
+}
+function markCloudFormDirty(){cloudFormDirty=true;renderCloudSaveStatus();}
+function cloudProjectEditingReady(owner,id){
+  if(!authBackendConfigured)return true;
+  if(!cloudJournalAvailable||!cloudJournal?.ready||cloudJournal.actor!==state.user?.id||cloudJournal.loadError||!cloudWorkspaceVerified||cloudWorkspacePromise){
+    toast('Cloud workspace is not verified yet. Project editing is paused to protect your data.');return false;
+  }
+  if(id&&cloudJournal.hasConflict(owner,id)){
+    toast('This project has an unresolved cloud conflict. Download the retained draft before recovery.');return false;
+  }
+  return true;
+}
+function recordCloudProjectConfirmation(owner,project,stamp){
+  if(!cloudJournal||!stamp||cloudJournal.actor!==state.user?.id)return;
+  cloudJournal.noteCloud(owner,project,stamp);
+}
+async function flushCloudProjectQueue(owner,{requireConfirmed=false}={}){
+  if(!authBackendConfigured)return true;
+  if(!cloudJournal?.ready||cloudJournal.actor!==state.user?.id){
+    if(requireConfirmed)throw new Error('Cloud recovery queue is not ready.');
+    return false;
+  }
+  if(cloudJournal.flushing)await cloudJournal.flushing;
+  const result=await cloudJournal.flush(owner);
+  if(requireConfirmed&&!result)throw new Error('Project changes are not confirmed in Supabase. Retry or download the retained drafts before continuing.');
+  return result;
+}
+function downloadPendingCloudDrafts(){
+  if(!cloudJournal||!state.user||cloudJournal.actor!==state.user.id)return;
+  const drafts=cloudJournal.entries();if(!drafts.length)return;
+  const payload={type:'Scope Builder pending project recovery',version:1,exportedAt:nowIso(),drafts};
+  downloadBlob(new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}),'ScopeBuilder-pending-projects-'+new Date().toISOString().slice(0,10)+'.json');
+}
+function flushCurrentProjectForms(){
+  if(state.currentProjectId&&state.editorReady)saveEditorProject();
+  if(state.currentKickoffProjectId)flushKickoffForm();
+}
+
 
 function uid() { return crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`; }
 function nowIso() { return new Date().toISOString(); }
@@ -807,14 +873,18 @@ function getProjectsForUser(username, {includeDeleted=true}={}) {
   if (!username) return [];
   const key=ownerKey(username), data=readDataStore();
   const projects=(data.projects[key] || []).map(p=>normalizeProject(p, username));
+  if(cloudJournal?.ready)cloudJournal.rememberIfMissing(username,projects);
   return includeDeleted ? projects : projects.filter(p=>!p.deletedByUser);
 }
 function saveProjectsForUser(username, projects) {
   if (!username) return;
   const key=ownerKey(username), data=readDataStore();
+  const cloud=Boolean(authBackendConfigured&&authClient&&state.user);
+  if(cloud&&(!cloudJournal?.ready||cloudJournal.actor!==state.user.id||cloudJournal.loadError))throw new Error('Cloud recovery journal is unavailable; project save paused.');
   data.projects[key] = projects.map(p=>normalizeProject(p, username));
-  writeDataStore(data);
-  if(authBackendConfigured&&authClient&&state.user)scheduleCloudProjectSync(username,data.projects[key]);
+  if(cloud)cloudJournal.capture(username,data.projects[key]);
+  try{writeDataStore(data);}
+  finally{if(cloud)scheduleCloudProjectSync(username,data.projects[key]);}
 }
 function getProjects() {
   if (!state.user) return [];
@@ -874,15 +944,18 @@ function makeProject(name="Untitled Project", client="", projectNumber="", estim
 }
 
 function toast(msg) { const el=$("#toast"); el.textContent=msg; el.classList.add("show"); clearTimeout(el._t); el._t=setTimeout(()=>el.classList.remove("show"),2200); }
-function setSaveStatus(text) { $("#saveStatus").textContent = text; }
+function setSaveStatus(text) {
+  $("#saveStatus").textContent=(authBackendConfigured&&text==="All changes saved")?"":text;
+  renderCloudSaveStatus();
+}
 function scheduleSave() {
   if(!state.editorReady||!state.currentProjectId)return;
-  setSaveStatus("Saving…");
+  markCloudFormDirty();setSaveStatus("Saving…");
   clearTimeout(state.saveTimer);
   state.saveTimer=setTimeout(()=>{
     if(!state.editorReady||!state.currentProjectId)return;
     saveEditorProject();
-    if(state.editorReady)setSaveStatus("All changes saved");
+    if(state.editorReady)setSaveStatus("");
   },450);
 }
 function showAuth() { $("#authView").classList.remove("hidden"); $("#appView").classList.add("hidden"); }
@@ -1008,10 +1081,19 @@ async function deleteCloudProjectFamily(username,familyId){
   if(error)throw error;
 }
 function scheduleCloudProjectSync(username,projects){
-  if(!authBackendConfigured||!authClient||!state.user||!username)return;
+  if(!authBackendConfigured||!authClient||!state.user||!username||!cloudJournal?.ready)return;
   const key=ownerKey(username);clearTimeout(cloudProjectSyncTimers.get(key));
-  const snapshot=JSON.parse(JSON.stringify(projects||[]));
-  const timer=setTimeout(async()=>{cloudProjectSyncTimers.delete(key);try{await syncProjectsToCloudNow(username,snapshot);}catch(err){console.error('Cloud project sync failed.',err);toast('Cloud sync could not complete. Your local copy is still saved.');}},550);
+  if(!cloudJournal.entries(username).some(d=>!d.conflict))return;
+  const actor=state.user.id;
+  const timer=setTimeout(async()=>{
+    cloudProjectSyncTimers.delete(key);
+    if(state.user?.id!==actor)return;
+    await flushCloudProjectQueue(username);
+    if(cloudJournal.entries(username).some(d=>!d.conflict)&&!cloudProjectSyncTimers.has(key)){
+      const retry=setTimeout(()=>{cloudProjectSyncTimers.delete(key);if(state.user?.id===actor)flushCloudProjectQueue(username).catch(console.error);},15000);
+      cloudProjectSyncTimers.set(key,retry);
+    }
+  },550);
   cloudProjectSyncTimers.set(key,timer);
 }
 function mergeCloudAndLocalProjects(localProjects,cloudRows,ownerUsername){
@@ -1029,7 +1111,14 @@ function mergeCloudAndLocalProjects(localProjects,cloudRows,ownerUsername){
 async function loadCloudWorkspace(){
   if(!authBackendConfigured||!authClient||!state.user)return;
   if(cloudWorkspacePromise)return cloudWorkspacePromise;
+  cloudWorkspaceVerified=false;
   cloudWorkspacePromise=(async()=>{
+    if(!cloudJournalAvailable)throw new Error('Project recovery journal script did not load.');
+    const actor=state.user.id;
+    await cloudJournal.prepare(actor);
+    if(cloudJournal.flushing)await cloudJournal.flushing;
+    if(state.user?.id!==actor)throw new Error('Account changed while loading cloud workspace.');
+    if(cloudJournal.loadError)throw new Error('Could not open the local recovery journal.');
     await loadCloudSharedSettings();
     const profiles=await refreshCloudProfileCache();
     const {data:rows,error}=await authClient.from('projects').select('id,family_id,owner_id,project_name,project_number,client_name,version_label,workflow_status,project_data,created_at,updated_at,deleted_at').order('updated_at',{ascending:false});
@@ -1057,8 +1146,12 @@ async function loadCloudWorkspace(){
     const pendingCloudUpdates=[];
     for(const profile of profiles){
       const email=ownerKey(profile.email);if(!email)continue;
-      const localProjects=data.projects[email]||[];
+      const cachedProjects=data.projects[email]||[];
       const cloudProjects=grouped.get(profile.id)||[];
+      const queuedIds=new Set(cloudJournal.entries(profile.email).map(d=>String(d.project.id)));
+      await cloudJournal.reconcile(profile.email,cloudProjects);
+      // Do not allow the old local cache to bypass an outstanding journal draft.
+      const localProjects=cachedProjects.filter(p=>!queuedIds.has(String(p.id)));
       const byId=new Map(cloudProjects.map(row=>[row.id,row]));
       const pending=localProjects.filter(p=>{
         const cloud=byId.get(p.id);
@@ -1068,17 +1161,25 @@ async function loadCloudWorkspace(){
         return localTime>cloudTime+1000;
       });
       if(pending.length)pendingCloudUpdates.push({email:profile.email,projects:pending});
-      data.projects[email]=mergeCloudAndLocalProjects(localProjects,cloudProjects,profile.email);
+      data.projects[email]=cloudJournal.overlay(profile.email,mergeCloudAndLocalProjects(localProjects,cloudProjects,profile.email));
     }
     // Don't blindly UPSERT all 51+ cloud projects on every sign-in. That
     // creates unnecessary writes and recovery snapshots. Only push genuinely
     // newer local records; preserve them before trimming the browser cache.
     for(const pending of pendingCloudUpdates)await syncProjectsToCloudNow(pending.email,pending.projects);
+    if(state.user?.id!==actor)throw new Error('Account changed while loading projects.');
+    for(const profile of profiles)cloudJournal.remember(profile.email,data.projects[ownerKey(profile.email)]||[]);
     writeDataStore(data);
+    cloudJournal.ready=true;cloudWorkspaceVerified=true;renderCloudSaveStatus();
     // Missing browser-only files must not prevent the project list from loading.
     try{await migrateLocalAssetsToCloud();}
     catch(err){console.error("Non-fatal cloud asset migration failure.",err);}
-  })().finally(()=>{cloudWorkspacePromise=null;});
+  })().finally(()=>{
+    cloudWorkspacePromise=null;renderCloudSaveStatus();
+    if(cloudJournal?.ready&&state.user?.id===cloudJournal.actor)
+      for(const owner of new Set(cloudJournal.entries().map(d=>d.owner)))scheduleCloudProjectSync(owner);
+  });
+  renderCloudSaveStatus();
   return cloudWorkspacePromise;
 }
 async function refreshDashboardFromCloud(){
