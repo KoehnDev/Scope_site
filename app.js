@@ -394,7 +394,15 @@ async function downloadQuoteAssetFromCloud(key){
 }
 async function migrateLocalAssetsToCloud(){
   if(!authBackendConfigured||!authClient||!state.user)return;
-  const localAssets=await getAllQuoteAssetsLocal();if(!localAssets.length)return;
+  const allLocalAssets=await getAllQuoteAssetsLocal();
+  // Do not upload unreferenced cached images from an earlier project/account.
+  const visibleProjects=Object.entries(readDataStore().projects||{}).flatMap(([owner,projects])=>(isAdmin()||ownerKey(owner)===ownerKey(state.user.username))?projects:[]);
+  const referenced=new Set();
+  for(const project of visibleProjects){
+    for(const quote of project.kickoff?.quotes||[])for(const key of quote.pages||[])referenced.add(key);
+    for(const division of project.kickoff?.divisions||[])for(const key of kickoffImageKeysFromHtml(division.notesHtml||''))referenced.add(key);
+  }
+  const localAssets=allLocalAssets.filter(asset=>referenced.has(asset.key));if(!localAssets.length)return;
   const {data:cloudRows,error}=await authClient.from('project_assets').select('asset_key');
   if(error)throw error;
   const cloudKeys=new Set((cloudRows||[]).map(r=>r.asset_key));
@@ -1129,7 +1137,8 @@ async function loadCloudWorkspace(){
     if(error)throw error;
     const grouped=new Map();
     (rows||[]).forEach(row=>{if(!grouped.has(row.owner_id))grouped.set(row.owner_id,[]);grouped.get(row.owner_id).push(row);});
-    const data=readDataStore();
+    // Work on a separate snapshot until any legacy drafts have been journaled.
+    const data=cloneJson(readDataStore());
     const activeEmails=new Set(profiles.map(p=>ownerKey(p.email)).filter(Boolean));
     const currentAdminKey=ownerKey(state.user.username);
     for(const key of Object.keys(data.projects||{})){
@@ -1149,6 +1158,7 @@ async function loadCloudWorkspace(){
     for(const key of Object.keys(data.users||{})){if(!activeEmails.has(key))delete data.users[key];}
     for(const profile of profiles){
       const email=ownerKey(profile.email);if(!email)continue;
+      if(!isAdmin()&&email!==ownerKey(state.user.username)){delete data.projects[email];continue;}
       const cachedProjects=data.projects[email]||[];
       const cloudProjects=grouped.get(profile.id)||[];
       const queuedIds=new Set(cloudJournal.entries(profile.email).map(d=>String(d.project.id)));
@@ -1176,6 +1186,7 @@ async function loadCloudWorkspace(){
       data.projects[email]=cloudJournal.overlay(profile.email,confirmed).sort((a,b)=>(Date.parse(b.updatedAt||b.createdAt||0)||0)-(Date.parse(a.updatedAt||a.createdAt||0)||0));
     }
     await cloudJournal.io;
+    if(cloudJournal.storageError&&cloudJournal.entries().length)throw new Error('Pending local recovery could not be stored. Existing browser cache was not replaced.');
     if(state.user?.id!==actor)throw new Error('Account changed while loading projects.');
     for(const profile of profiles)cloudJournal.remember(profile.email,data.projects[ownerKey(profile.email)]||[]);
     writeDataStore(data);
@@ -3386,7 +3397,7 @@ function collectEditorProject() {
 function saveEditorProject() {
   if(!state.editorReady)return;
   const current=getCurrentProject();if(!current)return;
-  if(current.locked||current.deletedByUser){setSaveStatus(current.deletedByUser?"Deleted · recovery copy":"Locked · read only");return;}
+  if(current.locked||current.deletedByUser){cloudFormDirty=false;setSaveStatus(current.deletedByUser?"Deleted · recovery copy":"Locked · read only");return;}
   const p=collectEditorProject();if(!p)return;
   if(JSON.stringify(p)!==JSON.stringify(current))putProject(p,state.currentProjectOwner);
   cloudFormDirty=false;renderCloudSaveStatus();
