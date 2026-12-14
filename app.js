@@ -685,7 +685,17 @@ function googleGeocodeAddress(address){
 
 function cloneJson(value){ return JSON.parse(JSON.stringify(value)); }
 
+// Project data version is independent of website version and proposal revision.
+const PROJECT_DATA_VERSION = 1;
+function legacyNestedId(project,kind,index){
+  return 'legacy-'+String(project.id||project.familyId||'project')+'-'+kind+'-'+index;
+}
 function normalizeProject(p, ownerUsername="") {
+  // Additive compatibility migration: preserve unknown fields, existing IDs,
+  // timestamps and user values. A read alone must not schedule cloud writes.
+  // Future versions must never be silently downgraded.
+  if(!Number.isInteger(p.projectDataVersion)||p.projectDataVersion<PROJECT_DATA_VERSION)
+    p.projectDataVersion=PROJECT_DATA_VERSION;
   if (!p.documentTitle || p.documentTitle.trim().toLowerCase() === "scope of work") p.documentTitle = "Proposal";
   if (!p.familyId) p.familyId = p.id;
   if (!Number.isInteger(p.version)) p.version = 0;
@@ -700,7 +710,7 @@ function normalizeProject(p, ownerUsername="") {
   p.acceptedAt = p.acceptedAt || null;
   p.kickoff = {...(p.kickoff||{})};
   p.kickoff.quotes = Array.isArray(p.kickoff.quotes) ? p.kickoff.quotes.map(q=>({...q,pages:Array.isArray(q.pages)?q.pages:[],divisionId:q.divisionId||null})) : [];
-  p.kickoff.divisions = Array.isArray(p.kickoff.divisions) ? p.kickoff.divisions.map(d=>({id:d.id||uid(),number:String(d.number||""),description:String(d.description||""),subcontractor:String(d.subcontractor||""),contactName:String(d.contactName||""),phone:String(d.phone||""),email:String(d.email||""),budget:String(d.budget||""),notesHtml:sanitizeScopeHtml(d.notesHtml||plainTextToRichHtml(d.notes||"")),sourceDivisionNumber:d.sourceDivisionNumber||"",proposalReferenceNumber:d.proposalReferenceNumber||d.sourceDivisionNumber||""})) : [];
+  p.kickoff.divisions = Array.isArray(p.kickoff.divisions) ? p.kickoff.divisions.map((d,index)=>({...d,id:d.id||legacyNestedId(p,'kickoff-division',index),number:String(d.number||""),description:String(d.description||""),subcontractor:String(d.subcontractor||""),contactName:String(d.contactName||""),phone:String(d.phone||""),email:String(d.email||""),budget:String(d.budget??""),notesHtml:sanitizeScopeHtml(d.notesHtml||plainTextToRichHtml(d.notes||"")),sourceDivisionNumber:d.sourceDivisionNumber||"",proposalReferenceNumber:d.proposalReferenceNumber||d.sourceDivisionNumber||""})) : [];
   p.kickoff.pageOrder = Array.isArray(p.kickoff.pageOrder) ? p.kickoff.pageOrder.map(String) : [];
   p.kickoff.projectInfo = {...(p.kickoff.projectInfo||{})};
   p.kickoff.projectInfo.maps = {enabled:false,wide:true,close:true,street:false,wideZoom:12,closeZoom:17,streetHeading:0,streetPitch:0,streetFov:90,wideSnapshot:"",closeSnapshot:"",streetSnapshot:"",...(p.kickoff.projectInfo.maps||{})};
@@ -731,13 +741,14 @@ function normalizeProject(p, ownerUsername="") {
     const legacyPlain=String(p.alternates||"");
     const legacyRich=sanitizeScopeHtml(p.alternatesRichText||plainTextToRichHtml(legacyPlain));
     p.alternateScopes=(legacyPlain.trim()||String(legacyRich||"").replace(/<[^>]*>/g,"").trim())
-      ? [{id:uid(),title:"Alternate 01",enabled:p.sectionEnabled?.alternates!==false,text:legacyPlain,richText:legacyRich}]
+      ? [{id:legacyNestedId(p,'alternate',0),title:"Alternate 01",enabled:p.sectionEnabled?.alternates!==false,text:legacyPlain,richText:legacyRich}]
       : [];
   }else{
     p.alternateScopes=p.alternateScopes.map((a,index)=>{
       const text=String(a?.text||"");
       return {
-        id:a?.id||uid(),
+        ...a,
+        id:a?.id||legacyNestedId(p,'alternate',index),
         title:String(a?.title||`Alternate ${String(index+1).padStart(2,"0")}`),
         enabled:a?.enabled!==false,
         text,
@@ -770,6 +781,7 @@ function normalizeProject(p, ownerUsername="") {
     const existing=p.summary.basicDivisions[n]||{};
     const fallbackLabel=`${n} - ${p.divisions[n]?.title||t}`;
     p.summary.basicDivisions[n]={
+      ...existing,
       label:Object.prototype.hasOwnProperty.call(existing,"label")?existing.label:fallbackLabel,
       amount:Object.prototype.hasOwnProperty.call(existing,"amount")?existing.amount:(p.summary.divisionCosts?.[n]?.amount||"")
     };
@@ -779,13 +791,14 @@ function normalizeProject(p, ownerUsername="") {
   CSI_DIVISIONS.forEach(([n])=>{
     const saved=p.summary.divisionCosts[n]||{};
     p.summary.divisionCosts[n]={
-      amount:saved.amount||"",
+      ...saved,
+      amount:saved.amount??"",
       hidden:Boolean(saved.hidden),
-      subRows:Array.isArray(saved.subRows)?saved.subRows.map(r=>({id:r.id||uid(),label:r.label||"",amount:r.amount||""})):[]
+      subRows:Array.isArray(saved.subRows)?saved.subRows.map((r,index)=>({...r,id:r.id||legacyNestedId(p,'summary-'+n,index),label:r.label||"",amount:r.amount??""})):[]
     };
   });
-  p.summary.extraRows = Array.isArray(p.summary.extraRows) ? p.summary.extraRows.map(r=>({id:r.id||uid(),label:r.label||"",amount:r.amount||"",type:r.type==="subtotal"?"subtotal":"cost"})) : [];
-  p.summary.customDivisions = Array.isArray(p.summary.customDivisions) ? p.summary.customDivisions.map(r=>({id:r.id||uid(),label:r.label||"",amount:r.amount||"",afterDivision:String(r.afterDivision||"__start__")})) : [];
+  p.summary.extraRows = Array.isArray(p.summary.extraRows) ? p.summary.extraRows.map((r,index)=>({...r,id:r.id||legacyNestedId(p,'extra',index),label:r.label||"",amount:r.amount??"",type:r.type==="subtotal"?"subtotal":"cost"})) : [];
+  p.summary.customDivisions = Array.isArray(p.summary.customDivisions) ? p.summary.customDivisions.map((r,index)=>({...r,id:r.id||legacyNestedId(p,'custom',index),label:r.label||"",amount:r.amount??"",afterDivision:String(r.afterDivision||"__start__")})) : [];
   p.disclaimerId = p.disclaimerId || getDisclaimers()[0]?.id || "";
   return p;
 }
@@ -1573,6 +1586,9 @@ function saveKickoffFamilyData(kickoff){
   const familyId=current.familyId||current.id;
   const all=getProjectsForUser(owner,{includeDeleted:true});
   const copy=cloneJson(kickoff||{});
+  // No edit means no timestamp change and no cloud sync. Keep the existing
+  // revision family propagation for genuine kickoff edits.
+  if(JSON.stringify(copy)===JSON.stringify(current.kickoff||{}))return current;
   const updated=all.map(p=>(p.familyId||p.id)===familyId?{...p,kickoff:cloneJson(copy),accepted:true,acceptedAt:p.acceptedAt||current.acceptedAt||nowIso(),updatedAt:nowIso()}:p);
   saveProjectsForUser(owner,updated);
   return normalizeProject(updated.find(p=>p.id===state.currentKickoffProjectId)||updated.find(p=>(p.familyId||p.id)===familyId),owner);
@@ -1625,22 +1641,24 @@ function kickoffStreetPovFromLive(){
     };
   }catch{return null;}
 }
+function readKickoffInfoFromForm(info={}){
+  const projectInfo=cloneJson(info);
+  const livePov=kickoffStreetPovFromLive();
+  $$('[data-kickoff-info]').forEach(el=>projectInfo[el.dataset.kickoffInfo]=el.value);
+  projectInfo.maps={
+    ...(projectInfo.maps||{}),
+    enabled:Boolean($("#kickoffMapsEnabled")?.checked),
+    wide:Boolean($("#kickoffWideMapEnabled")?.checked),
+    close:Boolean($("#kickoffCloseMapEnabled")?.checked),
+    street:Boolean($("#kickoffStreetMapEnabled")?.checked),
+    wideZoom:12,closeZoom:17,
+    ...(livePov||{})
+  };
+  return projectInfo;
+}
 function saveKickoffInfoFromForm(){
   const p=getCurrentKickoffProject(); if(!p)return;
-  const livePov=kickoffStreetPovFromLive();
-  mutateKickoff(k=>{
-    k.projectInfo=k.projectInfo||{};
-    $$('[data-kickoff-info]').forEach(el=>k.projectInfo[el.dataset.kickoffInfo]=el.value);
-    k.projectInfo.maps={
-      ...(k.projectInfo.maps||{}),
-      enabled:Boolean($("#kickoffMapsEnabled")?.checked),
-      wide:Boolean($("#kickoffWideMapEnabled")?.checked),
-      close:Boolean($("#kickoffCloseMapEnabled")?.checked),
-      street:Boolean($("#kickoffStreetMapEnabled")?.checked),
-      wideZoom:12,closeZoom:17,
-      ...(livePov||{})
-    };
-  });
+  mutateKickoff(k=>{k.projectInfo=readKickoffInfoFromForm(k.projectInfo);});
   renderKickoffPageOrder();
 }
 function kickoffMapEmbedUrl(address,zoom){
@@ -2172,15 +2190,18 @@ function addKickoffDivision(sourceNumber=""){
   renderKickoffDivisions();renderKickoffPageOrder();activateKickoffTab('divisions');
   requestAnimationFrame(()=>$( `[data-kickoff-division-id="${CSS.escape(division.id)}"] input[data-kickoff-division-field="number"]` )?.focus());
 }
-function collectKickoffDivisionsFromDom(){
-  const p=getCurrentKickoffProject(); if(!p)return;
+function readKickoffDivisionsFromDom(p){
   const existing=new Map((p.kickoff.divisions||[]).map(d=>[d.id,d]));
-  const divisions=$$('.kickoff-division-card').map(card=>{
+  return $$('.kickoff-division-card').map(card=>{
     const id=card.dataset.kickoffDivisionId, old=existing.get(id)||{};
     const get=f=>card.querySelector(`[data-kickoff-division-field="${f}"]`)?.value||"";
     const editor=card.querySelector('.kickoff-rich-editor');
-    return {id,number:get('number'),description:get('description'),subcontractor:get('subcontractor'),contactName:get('contactName'),phone:get('phone'),email:get('email'),budget:get('budget'),notesHtml:sanitizeScopeHtml(editor?.innerHTML||""),sourceDivisionNumber:old.sourceDivisionNumber||"",proposalReferenceNumber:card.dataset.kickoffProposalReference||old.proposalReferenceNumber||old.sourceDivisionNumber||""};
+    return {...old,id,number:get('number'),description:get('description'),subcontractor:get('subcontractor'),contactName:get('contactName'),phone:get('phone'),email:get('email'),budget:get('budget'),notesHtml:sanitizeScopeHtml(editor?.innerHTML||""),sourceDivisionNumber:old.sourceDivisionNumber||"",proposalReferenceNumber:card.dataset.kickoffProposalReference||old.proposalReferenceNumber||old.sourceDivisionNumber||""};
   });
+}
+function collectKickoffDivisionsFromDom(){
+  const p=getCurrentKickoffProject(); if(!p)return;
+  const divisions=readKickoffDivisionsFromDom(p);
   mutateKickoff(k=>k.divisions=divisions);
   renderKickoffPageOrder();
 }
@@ -2946,9 +2967,10 @@ function addAlternateScope(){
   const card=$$('.alternate-scope-card').at(-1);if(card){card.classList.add('open');card.scrollIntoView({behavior:'smooth',block:'center'});setTimeout(()=>$('.alternate-title-input',card)?.focus(),220);}
 }
 function collectAlternateScopes(){
+  const existing=new Map((getCurrentProject()?.alternateScopes||[]).map(a=>[a.id,a]));
   return $$('.alternate-scope-card').map((card,index)=>{
     const editor=$('.rich-alternate-editor',card),text=richEditorPlainText(editor);
-    return {id:card.dataset.alternateId||uid(),title:$('.alternate-title-input',card)?.value.trim()||`Alternate ${String(index+1).padStart(2,'0')}`,enabled:$('.alternate-enabled',card)?.checked!==false,text,richText:sanitizeScopeHtml(editor?.innerHTML||plainTextToRichHtml(text))};
+    return {...(existing.get(card.dataset.alternateId)||{}),id:card.dataset.alternateId||uid(),title:$('.alternate-title-input',card)?.value.trim()||`Alternate ${String(index+1).padStart(2,'0')}`,enabled:$('.alternate-enabled',card)?.checked!==false,text,richText:sanitizeScopeHtml(editor?.innerHTML||plainTextToRichHtml(text))};
   });
 }
 
@@ -2984,9 +3006,13 @@ function addPriceItem() {
   const last=$$('.price-item-row:not(.base-bid-row) .price-name').at(-1); if(last)last.focus();
 }
 function collectPriceItems() {
+  const existing=new Map((getCurrentProject()?.priceItems||[]).map(a=>[a.id,a]));
   return $$('.price-item-row').map(row=>{
     const linkedId=row.dataset.alternateScopeId||'';
-    return {id:row.dataset.priceId,name:row.dataset.baseBid==='true'?"Base Bid":$('.price-name',row).value,description:"",price:$('.price-value',row).value,isBaseBid:row.dataset.baseBid==='true',...(linkedId?{alternateScopeId:linkedId}:{})};
+    const old=existing.get(row.dataset.priceId)||{};
+    const item={...old,id:row.dataset.priceId,name:row.dataset.baseBid==='true'?"Base Bid":$('.price-name',row).value,description:old.description??"",price:$('.price-value',row).value,isBaseBid:row.dataset.baseBid==='true'};
+    if(linkedId)item.alternateScopeId=linkedId;else delete item.alternateScopeId;
+    return item;
   });
 }
 
@@ -3091,9 +3117,10 @@ function collectSummaryEditor(p){
   p.summary.basicDivisions=p.summary.basicDivisions||{};
   $$('.basic-summary-division-row').forEach(row=>{
     const n=row.dataset.basicSummaryDivision;
-    p.summary.basicDivisions[n]={label:$('.basic-summary-label',row)?.value||"",amount:$('.basic-summary-amount',row)?.value||""};
+    p.summary.basicDivisions[n]={...(p.summary.basicDivisions[n]||{}),label:$('.basic-summary-label',row)?.value||"",amount:$('.basic-summary-amount',row)?.value||""};
   });
   p.summary.basicOverhead={
+    ...(p.summary.basicOverhead||{}),
     enabled:Boolean($("#basicOverheadEnabled")?.checked),
     label:$("#basicOverheadLabel")?.value||"Overhead",
     amount:$("#basicOverheadAmount")?.value||""
@@ -3101,14 +3128,19 @@ function collectSummaryEditor(p){
   p.summary.divisionCosts=p.summary.divisionCosts||{};
   $$('.summary-division-group').forEach(group=>{
     const n=group.dataset.summaryDivision;
+    const previous=p.summary.divisionCosts[n]||{};
+    const existing=new Map((previous.subRows||[]).map(r=>[r.id,r]));
     p.summary.divisionCosts[n]={
+      ...previous,
       amount:$('.summary-division-amount',group)?.value||"",
       hidden:!Boolean($('.summary-division-visible',group)?.checked),
-      subRows:$$('.summary-subrow',group).map(row=>({id:row.dataset.summarySubrowId||uid(),label:$('.summary-sub-label',row)?.value||"",amount:$('.summary-sub-amount',row)?.value||""}))
+      subRows:$$('.summary-subrow',group).map(row=>({...existing.get(row.dataset.summarySubrowId),id:row.dataset.summarySubrowId||uid(),label:$('.summary-sub-label',row)?.value||"",amount:$('.summary-sub-amount',row)?.value||""}))
     };
   });
-  p.summary.extraRows=$$('.summary-extra-row').map(row=>({id:row.dataset.summaryRowId||uid(),label:$('.summary-extra-label',row)?.value||"",amount:$('.summary-extra-amount',row)?.value||"",type:$('.summary-extra-type',row)?.value==='subtotal'?"subtotal":"cost"}));
-  p.summary.customDivisions=$$('.summary-custom-division-row').map(row=>({id:row.dataset.customSummaryDivisionId||uid(),label:$('.summary-custom-label',row)?.value||"",amount:$('.summary-custom-amount',row)?.value||"",afterDivision:row.dataset.afterDivision||"__start__"}));
+  const existingExtra=new Map((p.summary.extraRows||[]).map(r=>[r.id,r]));
+  const existingCustom=new Map((p.summary.customDivisions||[]).map(r=>[r.id,r]));
+  p.summary.extraRows=$$('.summary-extra-row').map(row=>({...existingExtra.get(row.dataset.summaryRowId),id:row.dataset.summaryRowId||uid(),label:$('.summary-extra-label',row)?.value||"",amount:$('.summary-extra-amount',row)?.value||"",type:$('.summary-extra-type',row)?.value==='subtotal'?"subtotal":"cost"}));
+  p.summary.customDivisions=$$('.summary-custom-division-row').map(row=>({...existingCustom.get(row.dataset.customSummaryDivisionId),id:row.dataset.customSummaryDivisionId||uid(),label:$('.summary-custom-label',row)?.value||"",amount:$('.summary-custom-amount',row)?.value||"",afterDivision:row.dataset.afterDivision||"__start__"}));
   return p.summary;
 }
 function addAdvancedDivisionSubRow(divisionNumber){
@@ -3487,9 +3519,19 @@ function kickoffRichLinesFromHtml(html=""){return kickoffContentBlocksFromHtml(h
 function kickoffPlainTextFromHtml(html=""){return kickoffContentBlocksFromHtml(html).map(b=>b.type==='line'?b.runs.map(x=>x.text).join(''):'[Image]').join('\n');}
 async function buildKickoffPdf(options={}){
   const previewOnly=Boolean(options.preview);
-  saveKickoffInfoFromForm();
-  if(document.querySelector('.kickoff-division-card'))collectKickoffDivisionsFromDom();
-  const p=getCurrentKickoffProject(); if(!p)return null;
+  let p;
+  if(previewOnly){
+    // Generate the PDF from an isolated working snapshot, including edits
+    // still in the form. Rendering must never write a project to the cloud.
+    const current=getCurrentKickoffProject();if(!current)return null;
+    p=cloneJson(current);
+    p.kickoff.projectInfo=readKickoffInfoFromForm(p.kickoff.projectInfo);
+    if(document.querySelector('.kickoff-division-card'))p.kickoff.divisions=readKickoffDivisionsFromDom(p);
+  }else{
+    saveKickoffInfoFromForm();
+    if(document.querySelector('.kickoff-division-card'))collectKickoffDivisionsFromDom();
+    p=getCurrentKickoffProject();if(!p)return null;
+  }
   if(!window.jspdf){toast('PDF library did not load.');return null;}
   const {jsPDF}=window.jspdf; const doc=new jsPDF({unit:'in',format:'letter',orientation:'portrait',compress:true});
   const pageW=8.5,pageH=11,contentX=1.12,right=.48,contentW=pageW-contentX-right,bottom=10.18;
