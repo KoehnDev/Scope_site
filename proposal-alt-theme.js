@@ -93,7 +93,7 @@
   // overrides cloud merge + archive/import functions and leaves proposal data intact.
   if (!document.querySelector('script[data-archive-sync-fix]')) {
     const script = document.createElement('script');
-    script.src = 'archive-sync-fix.js?v=20261214-1';
+    script.src = 'archive-sync-fix.js?v=20261214-2';
     script.async = false;
     script.dataset.archiveSyncFix = 'true';
     script.onerror = () => console.error('Archive sync stability patch failed to load.');
