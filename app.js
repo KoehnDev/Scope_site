@@ -87,7 +87,7 @@ function renderCloudSaveStatus(){
     else if(navigator.onLine===false){text='Offline — project changes pending';status='warning';}
     else if(cloudJournal?.flushing||cloudFormDirty){text='Saving project changes…';status='pending';}
     else{text='Project changes pending cloud save';status='warning';}
-  }else if(cloudJournal?.ready&&cloudWorkspaceVerified&&!cloudWorkspacePromise){text='Project changes synced';status='success';}
+  }else if(cloudJournal?.ready&&cloudWorkspaceVerified&&!cloudWorkspacePromise){text='Project records synced';status='success';}
   else if(!cloudWorkspacePromise){text='Cloud workspace not verified';status='warning';}
   el.textContent=text;el.dataset.status=status;
   el.title=drafts.length?drafts.length+' pending project draft(s). Do not clear browser data until cloud saves are confirmed.':'Project record synchronization only. Attachment uploads and shared settings have separate save results.';
@@ -102,6 +102,9 @@ function cloudProjectEditingReady(owner,id){
   }
   if(id&&cloudJournal.hasConflict(owner,id)){
     toast('This project has an unresolved cloud conflict. Download the retained draft before recovery.');return false;
+  }
+  if(id&&cloudJournal.hasRecoveredDraft(owner,id)){
+    toast('A recovered draft is still being checked. Retry saves before editing this project.');return false;
   }
   return true;
 }
@@ -1069,13 +1072,9 @@ function cloudProjectRow(p,ownerId,ownerUsername){
 }
 async function syncProjectsToCloudNow(username,projects){
   if(!authBackendConfigured||!authClient||!state.user||!username)return;
-  const ownerId=await resolveCloudOwnerId(username);if(!ownerId)return;
-  const list=(projects||[]).map(p=>normalizeProject(p,username));
-  if(list.length){
-    const rows=list.map(p=>cloudProjectRow(p,ownerId,username));
-    const {error}=await authClient.from('projects').upsert(rows,{onConflict:'id'});
-    if(error)throw error;
-  }
+  // The archive compatibility script replaces this function. Fail closed if
+  // that script has not loaded; never fall back to a blind owner-wide upsert.
+  throw new Error('Cloud compatibility layer is not ready. Refresh the page before retrying.');
 }
 async function deleteCloudProjectFamily(username,familyId){
   if(!authBackendConfigured||!authClient||!state.user||!username||!familyId)return;
@@ -1148,30 +1147,35 @@ async function loadCloudWorkspace(){
       }
     }
     for(const key of Object.keys(data.users||{})){if(!activeEmails.has(key))delete data.users[key];}
-    const pendingCloudUpdates=[];
     for(const profile of profiles){
       const email=ownerKey(profile.email);if(!email)continue;
       const cachedProjects=data.projects[email]||[];
       const cloudProjects=grouped.get(profile.id)||[];
       const queuedIds=new Set(cloudJournal.entries(profile.email).map(d=>String(d.project.id)));
       await cloudJournal.reconcile(profile.email,cloudProjects);
-      // Do not allow the old local cache to bypass an outstanding journal draft.
-      const localProjects=cachedProjects.filter(p=>!queuedIds.has(String(p.id)));
-      const byId=new Map(cloudProjects.map(row=>[row.id,row]));
-      const pending=localProjects.filter(p=>{
-        const cloud=byId.get(p.id);
-        if(!cloud)return true;
-        const localTime=Date.parse(p.updatedAt||p.createdAt||0)||0;
-        const cloudTime=Date.parse(cloud.updated_at||cloud.project_data?.updatedAt||0)||0;
-        return localTime>cloudTime+1000;
-      });
-      if(pending.length)pendingCloudUpdates.push({email:profile.email,projects:pending});
-      data.projects[email]=cloudJournal.overlay(profile.email,mergeCloudAndLocalProjects(localProjects,cloudProjects,profile.email));
+      const byId=new Map(cloudProjects.map(row=>[String(row.id),row]));
+      // Legacy cached projects without an original server token are not safe
+      // to silently restore or overwrite. Keep any possibly newer local copy
+      // in a durable recovery draft, rather than losing it or resurrecting an
+      // archived project. Explicit archive imports still use the normal path.
+      for(const raw of cachedProjects){
+        if(!raw?.id||queuedIds.has(String(raw.id)))continue;
+        const local=normalizeProject(cloneJson(raw),profile.email);
+        const row=byId.get(String(local.id));
+        if(!row?.project_data){
+          cloudJournal.retainLegacy(profile.email,local,'Older browser cache contains a project not present in the cloud. Retained for review.');
+          continue;
+        }
+        const cloud=normalizeProject({...cloneJson(row.project_data),ownerUsername:profile.email},profile.email);
+        if(ScopeProjectJournal.stable(local)===ScopeProjectJournal.stable(cloud))continue;
+        const localTime=Date.parse(local.updatedAt||local.createdAt||0)||0;
+        const cloudTime=Date.parse(cloud.updatedAt||cloud.createdAt||row.updated_at||0)||0;
+        if(localTime>=cloudTime)cloudJournal.retainLegacy(profile.email,local,'Older browser cache differs from the verified cloud version. Retained for review.');
+      }
+      const confirmed=cloudProjects.filter(row=>row.project_data).map(row=>normalizeProject({...cloneJson(row.project_data),ownerUsername:profile.email},profile.email));
+      data.projects[email]=cloudJournal.overlay(profile.email,confirmed).sort((a,b)=>(Date.parse(b.updatedAt||b.createdAt||0)||0)-(Date.parse(a.updatedAt||a.createdAt||0)||0));
     }
-    // Don't blindly UPSERT all 51+ cloud projects on every sign-in. That
-    // creates unnecessary writes and recovery snapshots. Only push genuinely
-    // newer local records; preserve them before trimming the browser cache.
-    for(const pending of pendingCloudUpdates)await syncProjectsToCloudNow(pending.email,pending.projects);
+    await cloudJournal.io;
     if(state.user?.id!==actor)throw new Error('Account changed while loading projects.');
     for(const profile of profiles)cloudJournal.remember(profile.email,data.projects[ownerKey(profile.email)]||[]);
     writeDataStore(data);
@@ -2612,6 +2616,7 @@ async function removeKickoffQuote(quoteId){
 }
 
 async function archiveFamilyToKoehn(familyId,ownerUsername){
+  if(authBackendConfigured)return toast('Archive compatibility layer is not ready. Refresh the page.');
   if(ownerKey(ownerUsername)!==ownerKey(state.user.username)&&!isAdmin())return toast("You can only archive your own projects.");
   const all=getProjectsForUser(ownerUsername,{includeDeleted:true});
   const family=all.filter(p=>(p.familyId||p.id)===familyId); if(!family.length)return toast("Project not found.");
@@ -2643,6 +2648,7 @@ async function archiveFamilyToKoehn(familyId,ownerUsername){
 }
 async function importKoehnProjectArchive(file){
   if(!file)return;
+  if(authBackendConfigured)return toast('Archive compatibility layer is not ready. Refresh the page.');
   try{
     const payload=await readKoehnArchiveFile(file);
     const originalOwner=String(payload.ownerUsername||"");
@@ -4497,6 +4503,7 @@ async function adminRemoveRemoteUser(userId,email){
   const ok=confirm(`Remove ${email} from Scope Builder?\n\nThey will no longer be able to sign in. Any projects they own will be transferred to your Admin account so company project history is preserved. This account removal cannot be undone.`);
   if(!ok)return;
   try{
+    if(cloudJournal?.ready)await flushCloudProjectQueue(undefined,{requireConfirmed:true});
     const result=await supabaseFunctionFetch('scope-admin-remove-user',{method:'POST',body:JSON.stringify({userId})});
     const data=readDataStore(),targetKey=ownerKey(email);delete data.users[targetKey];delete data.projects[targetKey];writeDataStore(data);
     await loadCloudWorkspace();await renderAdminUsers();refreshDashboardNav();renderProjects();toast(`${email} removed. Their projects were transferred to ${result.projectsTransferredTo||state.user.username}.`);
@@ -4556,6 +4563,10 @@ function mergeDisclaimers(existing=[], incoming=[]) {
 async function restoreDataBackup(file) {
   if (!file) return;
   try {
+    if(authBackendConfigured&&state.user){
+      if(!cloudProjectEditingReady(state.user.username))return;
+      await flushCloudProjectQueue(undefined,{requireConfirmed:true});
+    }
     const text=await file.text();
     const payload=JSON.parse(text);
     if (payload?.type!=="Koehn Scope Builder Backup" || !payload?.data) throw new Error("Not a Koehn Scope Builder backup file.");
@@ -4582,6 +4593,19 @@ async function restoreDataBackup(file) {
     }
     const users=Object.values(merged.users||{}).filter(Boolean);
     if (users.length && !users.some(u=>u.role==="admin")) {users[0].role="admin";merged.users[users[0].username.toLowerCase()]=users[0];}
+    if(authBackendConfigured&&state.user&&cloudJournal?.ready){
+      // An authenticated backup restore is explicit, not an unknown stale
+      // cache. Capture only owners this account can manage.
+      for(const [key,projects] of Object.entries(merged.projects||{})){
+        const profile=getUserRecord(key);
+        if(ownerKey(key)!==ownerKey(state.user.username)&&(!isAdmin()||profile?.authProvider!=='supabase'))continue;
+        const normalized=(projects||[]).map(p=>normalizeProject(cloneJson(p),key));
+        merged.projects[key]=normalized;
+        cloudJournal.capture(key,normalized);
+      }
+      await cloudJournal.io;
+      await flushCloudProjectQueue(undefined,{requireConfirmed:true});
+    }
     writeDataStore(merged);
     const importedCount=Object.values(incoming.projects||{}).reduce((n,arr)=>n+(Array.isArray(arr)?arr.length:0),0);
     if (state.user) {
@@ -4609,8 +4633,12 @@ $("#logoutBtn").addEventListener("click",async()=>{
   try{
     flushCurrentProjectForms();
     if(authBackendConfigured&&authClient){
-      if(cloudJournal?.ready)await flushCloudProjectQueue(undefined,{requireConfirmed:true});
-      if(cloudFormDirty||cloudJournal?.entries().length)throw new Error('Pending project changes are not confirmed. Retry or download the recovery drafts before signing out.');
+      if(cloudJournal?.ready)await flushCloudProjectQueue();
+      if(cloudFormDirty||cloudJournal?.entries().length){
+        await cloudJournal?.io;
+        if(cloudFormDirty||cloudJournal?.storageError)throw new Error('Pending changes could not be safely journaled. Download your drafts before closing.');
+        if(!confirm('Some project changes are not confirmed in Supabase. Sign out and retain their recovery drafts on this browser? Do not clear browser data.'))return;
+      }
       await authClient.auth.signOut();
     }else localStorage.removeItem(sessionKey());
     state.user=null;$("#userMenuPopover").classList.add('hidden');showAuth();
@@ -4702,7 +4730,7 @@ document.addEventListener('focusout',e=>{
 document.addEventListener('click',e=>{if(!e.target.closest('.project-card-actions'))$$('.project-menu').forEach(x=>x.classList.add('hidden'));});
 window.addEventListener('beforeunload',e=>{
   if(cloudFormDirty){try{flushCurrentProjectForms();}catch(err){console.error('Could not capture pending edits before exit.',err);}}
-  if(cloudFormDirty||cloudJournal?.entries().length||cloudJournal?.flushing){e.preventDefault();e.returnValue='';}
+  if(cloudFormDirty||(state.user&&cloudJournal?.actor===state.user.id&&(cloudJournal.entries().length||cloudJournal.flushing))){e.preventDefault();e.returnValue='';}
 });
 
 readDataStore();initializeAuthentication();
