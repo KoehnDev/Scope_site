@@ -62,6 +62,7 @@
         <span id="cloudSyncStatus" class="save-status cloud-save-status" data-status="pending" role="status" aria-live="polite">Checking cloud projects…</span>
         <button id="cloudSyncRetry" class="btn btn-secondary btn-small hidden" type="button">Retry saves</button>
         <button id="cloudSyncDownload" class="btn btn-secondary btn-small hidden" type="button">Download drafts</button>
+        <button id="cloudSyncReview" class="btn btn-secondary btn-small hidden" type="button">Review conflicts</button>
         <button id="backToDashboard" class="btn btn-ghost hidden">Projects</button>
         <button id="exportPdfBtn" class="btn btn-primary hidden">Export PDF</button>
         <button id="adminPanelBtn" class="btn btn-secondary hidden">Admin</button>
@@ -633,6 +634,14 @@
     </form>
   </dialog>
 
+  <dialog id="cloudConflictDialog" class="modal">
+    <div class="modal-card" style="max-width:720px;max-height:80vh;overflow:auto">
+      <div class="modal-header"><div><span class="eyebrow">Project recovery</span><h2>Review cloud conflicts</h2></div></div>
+      <p>Use the verified cloud version to unblock a project. Local drafts remain downloadable; no cloud records are deleted. To restore an archived project, import its original .koehn file.</p>
+      <div id="cloudConflictList" style="display:grid;gap:12px"></div>
+      <div class="modal-actions"><button id="cloudConflictClose" type="button" class="btn btn-secondary">Close</button></div>
+    </div>
+  </dialog>
   <input id="backupFileInput" type="file" accept=".ksb,.json,application/json" hidden />
   <input id="projectArchiveFileInput" type="file" accept=".koehn,application/octet-stream,application/json" hidden />
   <input id="kickoffQuoteFileInput" type="file" accept="application/pdf,.pdf" hidden />
@@ -649,8 +658,8 @@
       document.write('<scr' + 'ipt src="https://unpkg.com/@supabase/supabase-js@2"></scr' + 'ipt>');
     }
   </script>
-  <script src="project-cloud-journal.js?v=20261214-3"></script>
-  <script src="app.js?v=20261214-5"></script>
+  <script src="project-cloud-journal.js?v=20261214-4"></script>
+  <script src="app.js?v=20261214-6"></script>
   <script src="proposal-alt-theme.js?v=20261214-3"></script>
 </body>
 </html>
