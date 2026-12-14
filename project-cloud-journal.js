@@ -7,6 +7,14 @@
   const ownerKey=x=>String(x||'').toLowerCase();
   const projectKey=(owner,id)=>JSON.stringify([ownerKey(owner),String(id)]);
   const equal=(a,b)=>stable(a)===stable(b);
+  function archiveComparable(project,owner,normalize){
+    const copy=normalize({...clone(project),ownerUsername:owner,archived:false},owner);
+    // These fields are changed deliberately by archive restoration, not edits.
+    delete copy.updatedAt;
+    delete copy.archiveImportedAt;
+    delete copy.archiveOriginalUpdatedAt;
+    return stable(copy);
+  }
   class ProjectJournal {
     constructor({storage,transport,makeId,changed=()=>{},normalize=x=>x}){
       Object.assign(this,{storage,transport,makeId,changed,normalize});
@@ -29,10 +37,52 @@
     }
     flagDuplicates(){
       const groups=new Map();
-      for(const d of this.drafts.values()){const k=projectKey(d.owner,d.project.id);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(d);}
+      for(const d of this.entries()){const k=projectKey(d.owner,d.project.id);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(d);}
       for(const list of groups.values())if(list.length>1)for(const d of list){d.conflict=true;d.reason='Multiple local drafts exist for this project.';}
     }
-    entries(owner){return [...this.drafts.values()].filter(d=>!owner||ownerKey(d.owner)===ownerKey(owner));}
+    entries(owner){return [...this.drafts.values()].filter(d=>!d.superseded&&(!owner||ownerKey(d.owner)===ownerKey(owner)));}
+    recoveryCopies(){return [...this.drafts.values()].filter(d=>d.superseded);}
+    archiveDraftMatches(owner,project,draft){
+      return String(project.id)===String(draft.project.id)&&archiveComparable(project,owner,this.normalize)===archiveComparable(draft.project,owner,this.normalize);
+    }
+    // Called only after an explicit archive restore, exact server readback,
+    // and attachment uploads succeed. A different local draft is never
+    // silently deleted: keep it as a downloadable non-queued recovery copy.
+    async completeArchiveRestore(owner,projects,priorDrafts){
+      const byId=new Map(projects.map(p=>[String(p.id),p]));
+      for(const prior of priorDrafts){
+        const current=this.drafts.get(prior.key),saved=byId.get(String(prior.project.id));
+        if(!current||!saved||current.generation!==prior.generation||stable(current.project)!==stable(prior.project))continue;
+        if(this.archiveDraftMatches(owner,saved,current)){
+          await this.remove(current);
+        }else{
+          const retained={...clone(current),key:this.makeId(),generation:1,superseded:true,
+            reason:'Retained before explicit archive replacement. Not queued for automatic upload.'};
+          // Use a new ID so a stale tab's acknowledgement cannot remove it.
+          try{
+            await this.storage.put(retained);
+            this.drafts.set(retained.key,retained);
+            await this.remove(current);
+          }catch(err){this.storageError=true;console.error('Could not preserve prior archive recovery draft.',err);}
+        }
+      }
+      await this.io;this.changed();
+    }
+    // The original .koehn file is the durable source for this explicit
+    // operation. Use fresh server tokens, never the stale autosave baseline.
+    async restoreArchiveRecords(owner,projects,rows){
+      const byId=new Map((rows||[]).map(r=>[String(r.id),r]));
+      const confirmed=[];
+      for(const project of projects){
+        const row=byId.get(String(project.id));
+        if(row&&!row.updated_at)throw new Error('Archive restore has no verified cloud version.');
+        const result=await this.transport.write({actor:this.actor,owner,project:clone(project),
+          baseKind:row?'existing':'new',baseStamp:row?.updated_at||null});
+        if(!result?.stamp)throw new Error(result?.reason||'Archive restore could not be confirmed. Keep the original archive and retry.');
+        this.noteCloud(owner,project,result.stamp);confirmed.push({id:project.id,stamp:result.stamp});
+      }
+      return confirmed;
+    }
     forProject(owner,id){return this.entries(owner).filter(d=>String(d.project.id)===String(id));}
     hasConflict(owner,id){return this.forProject(owner,id).some(d=>d.conflict);}
     hasRecoveredDraft(owner,id){return this.forProject(owner,id).some(d=>d.writer!==this.writer);}
