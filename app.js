@@ -66,6 +66,7 @@ const state = { user: null, currentProjectId: null, currentProjectOwner: null, e
 const $ = (sel, root=document) => root.querySelector(sel);
 const $$ = (sel, root=document) => [...root.querySelectorAll(sel)];
 let cloudFormDirty=false;
+let cloudArchiveImportBusy=false;
 let cloudWorkspaceVerified=false;
 const cloudJournalAvailable=Boolean(window.ScopeProjectJournal);
 const cloudJournal=cloudJournalAvailable?new ScopeProjectJournal.ProjectJournal({
@@ -78,9 +79,11 @@ function renderCloudSaveStatus(){
   if(!el)return;
   const company=Boolean(authBackendConfigured&&state.user);
   const drafts=cloudJournal&&cloudJournal.actor===state.user?.id?cloudJournal.entries():[];
+  const recoveryCopies=cloudJournal&&cloudJournal.actor===state.user?.id?cloudJournal.recoveryCopies():[];
   let text='Checking cloud projects…',status='pending';
   if(!company){text='Cloud not connected';status='warning';}
   else if(!cloudJournalAvailable||cloudJournal?.loadError){text='Recovery storage unavailable — editing paused';status='error';}
+  else if(cloudArchiveImportBusy){text='Restoring archive to cloud…';status='pending';}
   else if(drafts.some(d=>d.conflict)){text='Cloud conflict — draft retained';status='error';}
   else if(cloudFormDirty||drafts.length||cloudJournal?.flushing){
     if(cloudJournal?.storageError){text='Recovery storage failed — do not close';status='error';}
@@ -91,11 +94,13 @@ function renderCloudSaveStatus(){
   else if(!cloudWorkspacePromise){text='Cloud workspace not verified';status='warning';}
   el.textContent=text;el.dataset.status=status;
   el.title=drafts.length?drafts.length+' pending project draft(s). Do not clear browser data until cloud saves are confirmed.':'Project record synchronization only. Attachment uploads and shared settings have separate save results.';
-  if(retry){retry.classList.toggle('hidden',!company||!drafts.length);retry.disabled=Boolean(cloudJournal?.flushing);}
-  if(download)download.classList.toggle('hidden',!company||!drafts.length);
+  if(retry){retry.classList.toggle('hidden',!company||!drafts.length);retry.disabled=Boolean(cloudJournal?.flushing||cloudArchiveImportBusy);}
+  if(download){download.classList.toggle('hidden',!company||(!drafts.length&&!recoveryCopies.length));download.textContent=drafts.length?'Download drafts':'Download recovery copies';}
+  const importBtn=$("#importProjectArchiveBtn");if(importBtn)importBtn.disabled=cloudArchiveImportBusy;
 }
 function markCloudFormDirty(){cloudFormDirty=true;renderCloudSaveStatus();}
 function cloudProjectEditingReady(owner,id){
+  if(cloudArchiveImportBusy){toast('Archive restoration is in progress.');return false;}
   if(!authBackendConfigured)return true;
   if(!cloudJournalAvailable||!cloudJournal?.ready||cloudJournal.actor!==state.user?.id||cloudJournal.loadError||!cloudWorkspaceVerified||cloudWorkspacePromise){
     toast('Cloud workspace is not verified yet. Project editing is paused to protect your data.');return false;
@@ -114,6 +119,10 @@ function recordCloudProjectConfirmation(owner,project,stamp){
 }
 async function flushCloudProjectQueue(owner,{requireConfirmed=false}={}){
   if(!authBackendConfigured)return true;
+  if(cloudArchiveImportBusy){
+    if(requireConfirmed)throw new Error('Archive restoration is in progress.');
+    return false;
+  }
   // Do not race a dashboard's in-flight authoritative read. The completed
   // workspace load reschedules its pending drafts.
   if(cloudWorkspacePromise&&!cloudWorkspaceVerified){
@@ -131,7 +140,7 @@ async function flushCloudProjectQueue(owner,{requireConfirmed=false}={}){
 }
 function downloadPendingCloudDrafts(){
   if(!cloudJournal||!state.user||cloudJournal.actor!==state.user.id)return;
-  const drafts=cloudJournal.entries();if(!drafts.length)return;
+  const drafts=[...cloudJournal.entries(),...cloudJournal.recoveryCopies()];if(!drafts.length)return;
   const payload={type:'Scope Builder pending project recovery',version:1,exportedAt:nowIso(),drafts};
   downloadBlob(new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}),'ScopeBuilder-pending-projects-'+new Date().toISOString().slice(0,10)+'.json');
 }
@@ -364,11 +373,11 @@ function assetFileExtension(mime=""){
   if(m.includes("png"))return "png";
   return "jpg";
 }
-async function uploadQuoteAssetToCloud(record,{skipProjectSync=false}={}){
+async function uploadQuoteAssetToCloud(record,{skipProjectSync=false,archiveOwner=null}={}){
   if(!authBackendConfigured||!authClient||!state.user||!record?.blob||!record?.key)return;
-  const ownerUsername=assetOwnerUsername(record.familyId);
+  const ownerUsername=archiveOwner||assetOwnerUsername(record.familyId);
   const ownerId=await resolveCloudOwnerId(ownerUsername);
-  if(!ownerId)return;
+  if(!ownerId){if(archiveOwner)throw new Error('Archive attachment owner could not be verified.');return;}
   if(!skipProjectSync){
     if(cloudJournal?.ready)await flushCloudProjectQueue(ownerUsername,{requireConfirmed:true});
     else{
@@ -384,7 +393,13 @@ async function uploadQuoteAssetToCloud(record,{skipProjectSync=false}={}){
   const metadata={quoteId:record.quoteId||null,divisionId:record.divisionId||null,assetType:record.assetType||null,pageIndex:Number.isFinite(record.pageIndex)?record.pageIndex:null,width:record.width||null,height:record.height||null,createdAt:record.createdAt||nowIso()};
   const row={project_id:familyId,owner_id:ownerId,asset_key:record.key,family_id:familyId,asset_kind:record.assetType==="divisionImage"?"division_image":"quote_page",storage_path:storagePath,file_name:record.name||"",mime_type:record.mime||record.blob.type||"application/octet-stream",byte_size:record.blob.size||null,metadata};
   const {error:metaError}=await authClient.from('project_assets').upsert(row,{onConflict:'owner_id,asset_key'});
-  if(metaError){await authClient.storage.from(CLOUD_ASSET_BUCKET).remove([storagePath]).catch(()=>{});throw metaError;}
+  if(metaError){
+    // An archive may reference an existing stored object. Never remove that
+    // object just because its metadata write failed during a restore.
+    if(!archiveOwner)await authClient.storage.from(CLOUD_ASSET_BUCKET).remove([storagePath]).catch(()=>{});
+    throw metaError;
+  }
+  return true;
 }
 async function downloadQuoteAssetFromCloud(key){
   if(!authBackendConfigured||!authClient||!state.user||!key)return null;
@@ -1127,7 +1142,7 @@ function mergeCloudAndLocalProjects(localProjects,cloudRows,ownerUsername){
   return [...map.values()].sort((a,b)=>(Date.parse(b.updatedAt||b.createdAt||0)||0)-(Date.parse(a.updatedAt||a.createdAt||0)||0));
 }
 async function loadCloudWorkspace(){
-  if(!authBackendConfigured||!authClient||!state.user)return;
+  if(!authBackendConfigured||!authClient||!state.user||cloudArchiveImportBusy)return;
   if(cloudWorkspacePromise)return cloudWorkspacePromise;
   cloudWorkspaceVerified=false;
   cloudWorkspacePromise=(async()=>{
@@ -4647,6 +4662,7 @@ $("#downloadBackupBtn").addEventListener("click",downloadDataBackup);
 $("#restoreBackupBtn").addEventListener("click",triggerRestoreBackup);
 $("#backupFileInput").addEventListener("change",e=>restoreDataBackup(e.target.files?.[0]));
 $("#logoutBtn").addEventListener("click",async()=>{
+  if(cloudArchiveImportBusy)return toast('Archive restoration is in progress. Please finish the restore before signing out.');
   try{
     flushCurrentProjectForms();
     if(authBackendConfigured&&authClient){
@@ -4747,7 +4763,7 @@ document.addEventListener('focusout',e=>{
 document.addEventListener('click',e=>{if(!e.target.closest('.project-card-actions'))$$('.project-menu').forEach(x=>x.classList.add('hidden'));});
 window.addEventListener('beforeunload',e=>{
   if(cloudFormDirty){try{flushCurrentProjectForms();}catch(err){console.error('Could not capture pending edits before exit.',err);}}
-  if(cloudFormDirty||(state.user&&cloudJournal?.actor===state.user.id&&(cloudJournal.entries().length||cloudJournal.flushing))){e.preventDefault();e.returnValue='';}
+  if(cloudArchiveImportBusy||cloudFormDirty||(state.user&&cloudJournal?.actor===state.user.id&&(cloudJournal.entries().length||cloudJournal.flushing))){e.preventDefault();e.returnValue='';}
 });
 
 readDataStore();initializeAuthentication();
