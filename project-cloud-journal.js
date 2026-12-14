@@ -13,6 +13,10 @@
     delete copy.updatedAt;
     delete copy.archiveImportedAt;
     delete copy.archiveOriginalUpdatedAt;
+    delete copy.archivedAt;
+    delete copy.archivedBy;
+    delete copy.archiveTombstone;
+    delete copy.archiveRestoredAt;
     return stable(copy);
   }
   class ProjectJournal {
