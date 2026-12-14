@@ -75,7 +75,7 @@ const cloudJournal=cloudJournalAvailable?new ScopeProjectJournal.ProjectJournal(
   makeId:()=>uid(),normalize:normalizeProject,changed:renderCloudSaveStatus
 }):null;
 function renderCloudSaveStatus(){
-  const el=$("#cloudSyncStatus"),retry=$("#cloudSyncRetry"),download=$("#cloudSyncDownload");
+  const el=$("#cloudSyncStatus"),retry=$("#cloudSyncRetry"),download=$("#cloudSyncDownload"),review=$("#cloudSyncReview");
   if(!el)return;
   const company=Boolean(authBackendConfigured&&state.user);
   const drafts=cloudJournal&&cloudJournal.actor===state.user?.id?cloudJournal.entries():[];
@@ -96,6 +96,7 @@ function renderCloudSaveStatus(){
   el.title=drafts.length?drafts.map(d=>(d.project.projectName||d.project.id)+': '+(d.reason||'pending save')).join('\n')+'\nDo not clear browser data until cloud saves are confirmed.':'Project record synchronization only. Attachment uploads and shared settings have separate save results.';
   if(retry){retry.classList.toggle('hidden',!company||!drafts.length);retry.disabled=Boolean(cloudJournal?.flushing||cloudArchiveImportBusy);}
   if(download){download.classList.toggle('hidden',!company||(!drafts.length&&!recoveryCopies.length));download.textContent=drafts.length?'Download drafts':'Download recovery copies';}
+  if(review){review.classList.toggle('hidden',!company||!drafts.some(d=>d.conflict));review.disabled=Boolean(cloudArchiveImportBusy||cloudWorkspacePromise||cloudJournal?.flushing);}
   const importBtn=$("#importProjectArchiveBtn");if(importBtn)importBtn.disabled=cloudArchiveImportBusy;
 }
 function markCloudFormDirty(){cloudFormDirty=true;renderCloudSaveStatus();}
@@ -106,7 +107,7 @@ function cloudProjectEditingReady(owner,id){
     toast('Cloud workspace is not verified yet. Project editing is paused to protect your data.');return false;
   }
   if(id&&cloudJournal.hasConflict(owner,id)){
-    toast('This project has an unresolved cloud conflict. Download the retained draft before recovery.');return false;
+    toast('This project has an unresolved cloud conflict. Choose Review conflicts in the top toolbar to use the verified cloud version or reimport the archive.');return false;
   }
   if(id&&cloudJournal.hasRecoveredDraft(owner,id)){
     toast('A recovered draft is still being checked. Retry saves before editing this project.');return false;
@@ -143,6 +144,62 @@ function downloadPendingCloudDrafts(){
   const drafts=[...cloudJournal.entries(),...cloudJournal.recoveryCopies()];if(!drafts.length)return;
   const payload={type:'Scope Builder pending project recovery',version:1,exportedAt:nowIso(),drafts};
   downloadBlob(new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}),'ScopeBuilder-pending-projects-'+new Date().toISOString().slice(0,10)+'.json');
+}
+function showCloudConflictReview(){
+  if(!state.user||!cloudJournal||cloudJournal.actor!==state.user.id)return;
+  const dialog=$("#cloudConflictDialog"),list=$("#cloudConflictList");
+  if(!dialog||!list)return;
+  list.replaceChildren();
+  const groups=new Map();
+  for(const d of cloudJournal.entries().filter(d=>d.conflict)){
+    const familyId=String(d.project.familyId||d.project.id);
+    const key=JSON.stringify([ownerKey(d.owner),familyId]);
+    if(!groups.has(key))groups.set(key,{owner:d.owner,familyId,drafts:[]});
+    groups.get(key).drafts.push(d);
+  }
+  for(const {owner,familyId,drafts} of groups.values()){
+    const row=document.createElement('section');row.className='cloud-conflict-row';
+    const name=document.createElement('strong');name.textContent=drafts[0].project.projectName||familyId;
+    const reason=document.createElement('p');reason.textContent=owner+' — '+drafts.map(d=>d.reason||'Unverified local version').join('; ');
+    const button=document.createElement('button');button.type='button';button.className='btn btn-secondary';
+    button.textContent='Use cloud copy; keep draft';
+    button.addEventListener('click',()=>resolveCloudConflictFamily(owner,familyId,name.textContent,button));
+    row.append(name,reason,button);list.append(row);
+  }
+  if(!groups.size){const p=document.createElement('p');p.textContent='No unresolved project conflicts.';list.append(p);}
+  if(!dialog.open)dialog.showModal();
+}
+async function resolveCloudConflictFamily(owner,familyId,name,button){
+  if(!cloudProjectEditingReady(owner))return;
+  if(ownerKey(owner)!==ownerKey(state.user.username)&&!isAdmin())return toast('You can only resolve conflicts for your own projects.');
+  if(state.currentProjectId||state.currentKickoffProjectId)return toast('Return to Projects before resolving conflicts.');
+  const actor=state.user.id;
+  if(!confirm('Use the verified Supabase copy of '+name+'? Pending local versions will be kept as downloadable recovery copies. If the cloud project is archived or missing, it will disappear from the active list. You can restore it using the original .koehn file. No cloud data will be deleted or changed.'))return;
+  cloudArchiveImportBusy=true;button.disabled=true;renderCloudSaveStatus();
+  try{
+    if(cloudJournal.flushing)await cloudJournal.flushing;
+    const ownerId=await resolveCloudOwnerId(owner);
+    if(!ownerId)throw new Error('Cloud owner could not be verified.');
+    const {data:rows,error}=await authClient.from('projects').select('id,family_id,project_data,updated_at').eq('owner_id',ownerId).eq('family_id',familyId);
+    if(error)throw error;
+    if(state.user?.id!==actor)throw new Error('Account changed during recovery.');
+    if((rows||[]).some(r=>!r.project_data||!r.updated_at))throw new Error('Cloud project records could not be verified.');
+    const old=getProjectsForUser(owner,{includeDeleted:true});
+    const confirmed=(rows||[]).map(r=>normalizeProject({...cloneJson(r.project_data),ownerUsername:owner},owner));
+    const data=cloneJson(readDataStore()),key=ownerKey(owner);
+    // Preserve the drafts first, then replace only this family's cached copy.
+    // The server is untouched; a verified archived record stays hidden.
+    await cloudJournal.retainConflictFamily(owner,familyId);
+    cloudJournal.forgetFamily(owner,familyId,old);
+    for(const r of rows||[])recordCloudProjectConfirmation(owner,r.project_data,r.updated_at);
+    data.projects[key]=[...confirmed,...old.filter(p=>String(p.familyId||p.id)!==String(familyId))];
+    cloudJournal.remember(owner,data.projects[key]);
+    writeDataStore(data);
+    refreshDashboardNav();renderProjects();showCloudConflictReview();
+    const archived=confirmed.length&&confirmed.every(p=>p.archived);
+    toast(archived?'Cloud copy is archived. Import the original .koehn file to restore it.':confirmed.length?'Cloud copy restored to the workspace. Local draft retained.':'No matching cloud record. Local draft retained for recovery.');
+  }catch(err){console.error('Conflict resolution failed.',err);toast(err?.message||'Could not verify the cloud copy. Draft retained.');}
+  finally{cloudArchiveImportBusy=false;button.disabled=false;renderCloudSaveStatus();if(state.user?.id===actor)for(const owner of new Set(cloudJournal.entries().map(d=>d.owner)))scheduleCloudProjectSync(owner);}
 }
 function flushCurrentProjectForms(){
   if(state.currentProjectId&&state.editorReady)saveEditorProject();
@@ -2934,7 +2991,10 @@ function clearDeleted(p){
   return {...p,deletedByUser:false,deletedAt:null,deletedBy:null,deletedScope:null,updatedAt:nowIso()};
 }
 function softDeleteFamily(familyId,ownerUsername){
-  if(!cloudProjectEditingReady(ownerUsername)||cloudJournal?.entries(ownerUsername).some(d=>(d.project.familyId||d.project.id)===familyId&&d.conflict))return;
+  if(!cloudProjectEditingReady(ownerUsername))return;
+  if(cloudJournal?.entries(ownerUsername).some(d=>(d.project.familyId||d.project.id)===familyId&&d.conflict)){
+    toast('Resolve this project through Review conflicts before deleting. Your pending draft is protected.');return;
+  }
   if(ownerKey(ownerUsername)!==ownerKey(state.user?.username)&&!isAdmin())return toast("You can only delete your own projects.");
   const all=getProjectsForUser(ownerUsername,{includeDeleted:true}), family=all.filter(p=>p.familyId===familyId&&!p.deletedByUser);
   if(!family.length)return toast("This project is already deleted.");
@@ -4686,6 +4746,8 @@ $("#cloudSyncRetry")?.addEventListener('click',async()=>{
   catch(err){toast(err?.message||'Project saves still pending.');}
 });
 $("#cloudSyncDownload")?.addEventListener('click',downloadPendingCloudDrafts);
+$("#cloudSyncReview")?.addEventListener('click',showCloudConflictReview);
+$("#cloudConflictClose")?.addEventListener('click',()=>$("#cloudConflictDialog")?.close());
 window.addEventListener('online',()=>{if(state.user&&cloudJournal?.ready)flushCloudProjectQueue().catch(console.error);});
 window.addEventListener('offline',renderCloudSaveStatus);
 $("#userMenuBtn").addEventListener("click",()=>$("#userMenuPopover").classList.toggle('hidden'));
