@@ -84,7 +84,7 @@ function renderCloudSaveStatus(){
   if(!company){text='Cloud not connected';status='warning';}
   else if(!cloudJournalAvailable||cloudJournal?.loadError){text='Recovery storage unavailable — editing paused';status='error';}
   else if(cloudArchiveImportBusy){text='Restoring archive to cloud…';status='pending';}
-  else if(drafts.some(d=>d.conflict)){text='Cloud conflict — draft retained';status='error';}
+  else if(drafts.some(d=>d.conflict)){const conflicts=drafts.filter(d=>d.conflict);text=conflicts.length+' project conflict'+(conflicts.length===1?'':'s')+' — drafts retained';status='error';}
   else if(cloudFormDirty||drafts.length||cloudJournal?.flushing){
     if(cloudJournal?.storageError){text='Recovery storage failed — do not close';status='error';}
     else if(navigator.onLine===false){text='Offline — project changes pending';status='warning';}
@@ -93,7 +93,7 @@ function renderCloudSaveStatus(){
   }else if(cloudJournal?.ready&&cloudWorkspaceVerified&&!cloudWorkspacePromise){text='Project records synced';status='success';}
   else if(!cloudWorkspacePromise){text='Cloud workspace not verified';status='warning';}
   el.textContent=text;el.dataset.status=status;
-  el.title=drafts.length?drafts.length+' pending project draft(s). Do not clear browser data until cloud saves are confirmed.':'Project record synchronization only. Attachment uploads and shared settings have separate save results.';
+  el.title=drafts.length?drafts.map(d=>(d.project.projectName||d.project.id)+': '+(d.reason||'pending save')).join('\n')+'\nDo not clear browser data until cloud saves are confirmed.':'Project record synchronization only. Attachment uploads and shared settings have separate save results.';
   if(retry){retry.classList.toggle('hidden',!company||!drafts.length);retry.disabled=Boolean(cloudJournal?.flushing||cloudArchiveImportBusy);}
   if(download){download.classList.toggle('hidden',!company||(!drafts.length&&!recoveryCopies.length));download.textContent=drafts.length?'Download drafts':'Download recovery copies';}
   const importBtn=$("#importProjectArchiveBtn");if(importBtn)importBtn.disabled=cloudArchiveImportBusy;
@@ -802,6 +802,10 @@ function normalizeProject(p, ownerUsername="") {
   if (!Number.isInteger(p.version)) p.version = 0;
   p.parentRevisionId = p.parentRevisionId || null;
   p.archived = Boolean(p.archived);
+  p.archivedAt = p.archivedAt || null;
+  p.archivedBy = p.archivedBy || null;
+  p.archiveTombstone = Boolean(p.archiveTombstone || p.archived);
+  p.archiveRestoredAt = p.archiveRestoredAt || null;
   p.locked = Boolean(p.locked);
   p.deletedByUser = Boolean(p.deletedByUser);
   p.deletedAt = p.deletedAt || null;
@@ -904,12 +908,12 @@ function normalizeProject(p, ownerUsername="") {
   return p;
 }
 function ownerKey(username) { return String(username || "").toLowerCase(); }
-function getProjectsForUser(username, {includeDeleted=true}={}) {
+function getProjectsForUser(username, {includeDeleted=true,includeArchived=includeDeleted}={}) {
   if (!username) return [];
   const key=ownerKey(username), data=readDataStore();
   const projects=(data.projects[key] || []).map(p=>normalizeProject(p, username));
   if(cloudJournal?.ready)cloudJournal.rememberIfMissing(username,projects);
-  return includeDeleted ? projects : projects.filter(p=>!p.deletedByUser);
+  return projects.filter(p=>(includeDeleted||!p.deletedByUser)&&(includeArchived||!p.archived));
 }
 function saveProjectsForUser(username, projects) {
   if (!username) return;
@@ -1066,9 +1070,9 @@ async function loadCloudSharedSettings(){
 }
 
 function cloudProjectStatus(p){
+  if(p?.archived)return 'archived';
   if(p?.deletedByUser)return 'deleted';
   if(p?.accepted)return 'accepted';
-  if(p?.archived)return 'archived';
   return 'active';
 }
 async function refreshCloudProfileCache(){
@@ -1614,7 +1618,7 @@ function refreshDashboardNav(){
   $("#adminAllProjectsBtn").classList.toggle("hidden",!isAdmin());
   $("#adminDeletedProjectsBtn").classList.toggle("hidden",!isAdmin());
   if(isAdmin()){
-    const deletedCount=getAllUsers().reduce((n,u)=>n+getProjectsForUser(u.username,{includeDeleted:true}).filter(p=>p.deletedByUser).length,0);
+    const deletedCount=getAllUsers().reduce((n,u)=>n+getProjectsForUser(u.username,{includeDeleted:true}).filter(p=>p.deletedByUser&&!p.archived).length,0);
     $("#adminDeletedProjectCount").textContent=deletedCount;
   }
   if(!isAdmin()&&(state.dashboardMode==="admin"||state.dashboardMode==="deleted"))state.dashboardMode="active";
@@ -1641,7 +1645,7 @@ function renderProjects() {
   }else{
     getProjectsForUser(state.user.username,{includeDeleted:false}).forEach(p=>entries.push({owner:state.user.username,p}));
   }
-  entries=entries.filter(({p})=>[p.projectName,p.clientName,p.projectNumber].join(" ").toLowerCase().includes(q));
+  entries=entries.filter(({p})=>!p.archived&&[p.projectName,p.clientName,p.projectNumber].join(" ").toLowerCase().includes(q));
   const grouped=new Map();
   entries.forEach(({owner,p})=>{const key=`${ownerKey(owner)}::${p.familyId||p.id}`;if(!grouped.has(key))grouped.set(key,{owner,familyId:p.familyId||p.id,versions:[]});grouped.get(key).versions.push(p);});
   let families=[...grouped.values()].map(f=>{f.versions.sort((a,b)=>(a.version||0)-(b.version||0));f.latest=[...f.versions].sort((a,b)=>(b.version||0)-(a.version||0))[0];return f;});
