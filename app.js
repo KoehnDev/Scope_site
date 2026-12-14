@@ -77,7 +77,7 @@ function renderCloudSaveStatus(){
   const el=$("#cloudSyncStatus"),retry=$("#cloudSyncRetry"),download=$("#cloudSyncDownload");
   if(!el)return;
   const company=Boolean(authBackendConfigured&&state.user);
-  const drafts=cloudJournal?.actor===state.user?.id?cloudJournal.entries():[];
+  const drafts=cloudJournal&&cloudJournal.actor===state.user?.id?cloudJournal.entries():[];
   let text='Checking cloud projects…',status='pending';
   if(!company){text='Cloud not connected';status='warning';}
   else if(!cloudJournalAvailable||cloudJournal?.loadError){text='Recovery storage unavailable — editing paused';status='error';}
@@ -361,8 +361,11 @@ async function uploadQuoteAssetToCloud(record,{skipProjectSync=false}={}){
   const ownerId=await resolveCloudOwnerId(ownerUsername);
   if(!ownerId)return;
   if(!skipProjectSync){
-    const ownerProjects=getProjectsForUser(ownerUsername,{includeDeleted:true});
-    if(ownerProjects.length)await syncProjectsToCloudNow(ownerUsername,ownerProjects);
+    if(cloudJournal?.ready)await flushCloudProjectQueue(ownerUsername,{requireConfirmed:true});
+    else{
+      const ownerProjects=getProjectsForUser(ownerUsername,{includeDeleted:true});
+      if(ownerProjects.length)await syncProjectsToCloudNow(ownerUsername,ownerProjects);
+    }
   }
   const familyId=String(record.familyId||"");
   const ext=assetFileExtension(record.mime);
@@ -1077,8 +1080,10 @@ async function syncProjectsToCloudNow(username,projects){
 async function deleteCloudProjectFamily(username,familyId){
   if(!authBackendConfigured||!authClient||!state.user||!username||!familyId)return;
   const ownerId=await resolveCloudOwnerId(username);if(!ownerId)return;
+  if(cloudJournal?.ready)await flushCloudProjectQueue(username,{requireConfirmed:true});
   const {error}=await authClient.from('projects').delete().eq('owner_id',ownerId).eq('family_id',familyId);
   if(error)throw error;
+  cloudJournal?.forgetFamily(username,familyId,getProjectsForUser(username,{includeDeleted:true}));
 }
 function scheduleCloudProjectSync(username,projects){
   if(!authBackendConfigured||!authClient||!state.user||!username||!cloudJournal?.ready)return;
@@ -1307,6 +1312,7 @@ function replaceLocalProjectWithoutCloudSync(ownerUsername,project){
   if(idx>=0)list[idx]=normalizeProject(project,ownerUsername);
   else list.unshift(normalizeProject(project,ownerUsername));
   data.projects[key]=list;
+  cloudJournal?.remember(ownerUsername,list);
   writeDataStore(data);
 }
 async function restoreProjectRecoverySnapshot(snapshotId){
@@ -1315,9 +1321,11 @@ async function restoreProjectRecoverySnapshot(snapshotId){
   if(!current||!snapshotId||!ownerUsername||!authClient)return;
   const ok=confirm("Restore this recovery point?\n\nThe current project state will be preserved automatically first, so you can undo this restore from Recovery History.");
   if(!ok)return;
-  const buttons=$(".recovery-restore-btn");
+  const buttons=$$(".recovery-restore-btn");
   buttons.forEach(b=>b.disabled=true);
   try{
+    flushCurrentProjectForms();
+    if(cloudJournal?.ready)await flushCloudProjectQueue(ownerUsername,{requireConfirmed:true});
     const {data:row,error}=await authClient
       .from("project_recovery_snapshots")
       .select("id,project_id,family_id,owner_id,action,project_name,project_number,client_name,version_label,workflow_status,snapshot_data,created_at")
@@ -1346,7 +1354,9 @@ async function restoreProjectRecoverySnapshot(snapshotId){
     cloudRow.updated_at=restoredAt;
     cloudRow.project_data={...cloudRow.project_data,updatedAt:restoredAt};
 
-    const {error:updateError}=await authClient
+    const expectedStamp=cloudJournal?.base.get(JSON.stringify([ownerKey(ownerUsername),String(current.id)]))?.stamp;
+    if(!expectedStamp)throw new Error('Current cloud version is not verified. Return to Projects and reload before restoring.');
+    const {data:confirmedRestore,error:updateError}=await authClient
       .from("projects")
       .update({
         family_id:cloudRow.family_id,
@@ -1361,9 +1371,13 @@ async function restoreProjectRecoverySnapshot(snapshotId){
         deleted_at:cloudRow.deleted_at
       })
       .eq("id",current.id)
-      .eq("owner_id",ownerId);
+      .eq("owner_id",ownerId)
+      .eq("updated_at",expectedStamp)
+      .select("id,updated_at");
     if(updateError)throw updateError;
-
+    const confirmed=confirmedRestore?.find(r=>r.id===current.id&&r.updated_at);
+    if(!confirmed)throw new Error('Recovery restore was not confirmed. The cloud version may have changed; reload before retrying.');
+    recordCloudProjectConfirmation(ownerUsername,cloudRow.project_data,confirmed.updated_at);
     replaceLocalProjectWithoutCloudSync(ownerUsername,cloudRow.project_data);
     $("#projectRecoveryDialog")?.close();
     openProject(current.id,ownerUsername);
@@ -1540,11 +1554,12 @@ function refreshRoleUi() {
   if (!admin && companyTabButton?.classList.contains("active")) activateTab("info");
 }
 function enterDashboard() {
-  showApp(); requestPersistentBrowserStorage(); state.editorReady=false; clearTimeout(state.saveTimer); state.currentProjectId=null; state.currentProjectOwner=null; state.currentKickoffProjectId=null; state.currentKickoffOwner=null;
+  showApp(); requestPersistentBrowserStorage(); state.editorReady=false; clearTimeout(state.saveTimer); clearTimeout(state.kickoffSaveTimer); cloudFormDirty=false; state.currentProjectId=null; state.currentProjectOwner=null; state.currentKickoffProjectId=null; state.currentKickoffOwner=null;
   $("#dashboardView").classList.remove("hidden"); $("#editorView").classList.add("hidden"); $("#kickoffView").classList.add("hidden");
   $("#backToDashboard").classList.add("hidden"); $("#exportPdfBtn").classList.add("hidden");
   refreshRoleUi(); refreshDashboardNav(); renderProjects();
   if(authBackendConfigured&&authClient)refreshDashboardFromCloud();
+  renderCloudSaveStatus();
 }
 function setDashboardMode(mode){
   if((mode==="admin"||mode==="deleted")&&!isAdmin())mode="active";
@@ -1652,6 +1667,7 @@ function renderProjects() {
 }
 function openKickoff(projectId, ownerUsername){
   const owner=ownerUsername||state.user?.username;
+  if(!cloudProjectEditingReady(owner,projectId))return;
   const projects=getProjectsForUser(owner,{includeDeleted:true});
   const source=projects.find(p=>p.id===projectId);
   if(!source)return toast("Project not found.");
@@ -1660,7 +1676,7 @@ function openKickoff(projectId, ownerUsername){
   const acceptedAt=source.acceptedAt||nowIso();
   const updated=projects.map(raw=>{
     const p=normalizeProject({...raw},owner);
-    return p.familyId===familyId?{...p,accepted:true,acceptedAt:p.acceptedAt||acceptedAt,updatedAt:nowIso()}:p;
+    return p.familyId===familyId&&(!p.accepted||!p.acceptedAt)?{...p,accepted:true,acceptedAt:p.acceptedAt||acceptedAt,updatedAt:nowIso()}:p;
   });
   saveProjectsForUser(owner,updated);
   state.currentProjectId=null; state.currentProjectOwner=null; state.currentKickoffProjectId=source.id; state.currentKickoffOwner=owner; state.currentKickoffTab="info";
@@ -1725,9 +1741,17 @@ function populateKickoffBuilder(p){
   renderKickoffPageOrder();
   scheduleKickoffPdfPreview(80);
 }
-function scheduleKickoffSave(delay=320){
+function flushKickoffForm(){
   clearTimeout(state.kickoffSaveTimer);
-  state.kickoffSaveTimer=setTimeout(()=>{saveKickoffInfoFromForm();scheduleKickoffPdfPreview(650);},delay);
+  if(!state.currentKickoffProjectId)return;
+  saveKickoffInfoFromForm();
+  if(document.querySelector('.kickoff-division-card'))collectKickoffDivisionsFromDom();
+  cloudFormDirty=false;renderCloudSaveStatus();
+}
+function scheduleKickoffSave(delay=320){
+  markCloudFormDirty();
+  clearTimeout(state.kickoffSaveTimer);
+  state.kickoffSaveTimer=setTimeout(()=>{flushKickoffForm();scheduleKickoffPdfPreview(650);},delay);
 }
 function kickoffStreetPovFromLive(){
   const pano=state.kickoffStreetPanorama;
@@ -2414,7 +2438,7 @@ function renderKickoffDivisions(){
   });
   initializeScopeFontColorControls(list);
   $$('input[data-kickoff-division-field]',list).forEach(el=>{
-    const scheduleDivisionSave=()=>{clearTimeout(state.kickoffSaveTimer);state.kickoffSaveTimer=setTimeout(()=>{collectKickoffDivisionsFromDom();scheduleKickoffPdfPreview(650);},300);};
+    const scheduleDivisionSave=()=>scheduleKickoffSave(300);
     const field=el.dataset.kickoffDivisionField;
     el.addEventListener('input',()=>{
       if(field==='number')suggestKickoffDescriptionFromNumber(el.closest('.kickoff-division-card'));
@@ -2498,7 +2522,7 @@ function renderKickoffDivisions(){
     if(number&&!description)suggestKickoffDescriptionFromNumber(card);
   });
   $$('.kickoff-rich-editor',list).forEach(el=>{
-    el.addEventListener('input',()=>{clearTimeout(state.kickoffSaveTimer);state.kickoffSaveTimer=setTimeout(()=>{collectKickoffDivisionsFromDom();scheduleKickoffPdfPreview(650);},320);});
+    el.addEventListener('input',()=>scheduleKickoffSave(320));
     el.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&['b','i','u'].includes(e.key.toLowerCase())){e.preventDefault();const cmd={b:'bold',i:'italic',u:'underline'}[e.key.toLowerCase()];kickoffFormatSelection(el,cmd);}});
     el.addEventListener('paste',async e=>{
       const imageItem=[...(e.clipboardData?.items||[])].find(item=>item.kind==='file'&&String(item.type||'').startsWith('image/'));
@@ -2753,6 +2777,7 @@ function prepareDuplicateProject(source, ownerUsername) {
 }
 async function duplicateProject(projectId,ownerUsername,button=null){
   const owner=ownerUsername||state.user?.username;
+  if(!cloudProjectEditingReady(owner,projectId))return;
   if(ownerKey(owner)!==ownerKey(state.user?.username)&&!isAdmin())return toast('You can only duplicate your own projects.');
   const source=getProjectsForUser(owner,{includeDeleted:true}).find(p=>p.id===projectId);
   if(!source||source.deletedByUser)return toast('This project is not available to duplicate.');
@@ -2761,6 +2786,7 @@ async function duplicateProject(projectId,ownerUsername,button=null){
   const originalLabel=button?.textContent;
   if(button)button.textContent='Duplicating…';
   try{
+    if(cloudJournal?.ready)await flushCloudProjectQueue(owner,{requireConfirmed:true});
     const {project,assetKeys}=prepareDuplicateProject(source,owner);
     if(project.id===source.id||project.familyId!==(project.id)||project.familyId===(source.familyId||source.id)){
       throw new Error('The copy did not receive an independent project ID.');
@@ -2782,12 +2808,13 @@ async function duplicateProject(projectId,ownerUsername,button=null){
       const row=cloudProjectRow(project,ownerId,owner);
       const {data:inserted,error}=await authClient.from('projects')
         .insert(row)
-        .select('id,family_id')
+        .select('id,family_id,updated_at')
         .single();
       if(error)throw error;
-      if(inserted?.id!==project.id||inserted?.family_id!==project.familyId){
+      if(inserted?.id!==project.id||inserted?.family_id!==project.familyId||!inserted.updated_at){
         throw new Error('The duplicate was not confirmed as a separate cloud project.');
       }
+      recordCloudProjectConfirmation(owner,project,inserted.updated_at);
     }
 
     // Keep the new copy in the browser's current project list without
@@ -2836,6 +2863,7 @@ async function duplicateProject(projectId,ownerUsername,button=null){
 }
 
 function reviseProject(projectId, ownerUsername){
+  if(!cloudProjectEditingReady(ownerUsername,projectId))return;
   const source=getProjectsForUser(ownerUsername,{includeDeleted:true}).find(p=>p.id===projectId); if(!source)return;
   if(ownerKey(ownerUsername)!==ownerKey(state.user.username)&&!isAdmin())return toast("You can only revise your own proposals.");
   const family=familyProjects(ownerUsername,source.familyId,{includeDeleted:true});
@@ -2850,6 +2878,7 @@ function reviseProject(projectId, ownerUsername){
   refreshDashboardNav(); toast(`${versionLabel(revised)} created from ${versionLabel(sourceLatest)}.`); openProject(revised.id,ownerUsername);
 }
 function toggleProjectLock(projectId,ownerUsername){
+  if(!cloudProjectEditingReady(ownerUsername,projectId))return;
   if(ownerKey(ownerUsername)!==ownerKey(state.user.username)&&!isAdmin())return;
   const all=getProjectsForUser(ownerUsername,{includeDeleted:true}); const idx=all.findIndex(p=>p.id===projectId); if(idx<0)return;
   all[idx].locked=!all[idx].locked; all[idx].updatedAt=nowIso(); saveProjectsForUser(ownerUsername,all);
@@ -2863,6 +2892,7 @@ function clearDeleted(p){
   return {...p,deletedByUser:false,deletedAt:null,deletedBy:null,deletedScope:null,updatedAt:nowIso()};
 }
 function softDeleteFamily(familyId,ownerUsername){
+  if(!cloudProjectEditingReady(ownerUsername)||cloudJournal?.entries(ownerUsername).some(d=>(d.project.familyId||d.project.id)===familyId&&d.conflict))return;
   if(ownerKey(ownerUsername)!==ownerKey(state.user?.username)&&!isAdmin())return toast("You can only delete your own projects.");
   const all=getProjectsForUser(ownerUsername,{includeDeleted:true}), family=all.filter(p=>p.familyId===familyId&&!p.deletedByUser);
   if(!family.length)return toast("This project is already deleted.");
@@ -2872,6 +2902,7 @@ function softDeleteFamily(familyId,ownerUsername){
   refreshDashboardNav(); renderProjects(); toast("Project deleted from user workspace. Admin recovery copy retained.");
 }
 function softDeleteVersion(projectId,ownerUsername){
+  if(!cloudProjectEditingReady(ownerUsername,projectId))return;
   if(ownerKey(ownerUsername)!==ownerKey(state.user?.username)&&!isAdmin())return toast("You can only delete your own proposal versions.");
   const all=getProjectsForUser(ownerUsername,{includeDeleted:true}), idx=all.findIndex(p=>p.id===projectId); if(idx<0)return;
   const p=all[idx]; if(p.deletedByUser)return toast("This version is already deleted.");
@@ -2881,6 +2912,7 @@ function softDeleteVersion(projectId,ownerUsername){
   toast(`${versionLabel(p)} deleted. Admin recovery copy retained.`);
 }
 function restoreFamily(familyId,ownerUsername){
+  if(!cloudProjectEditingReady(ownerUsername)||cloudJournal?.entries(ownerUsername).some(d=>(d.project.familyId||d.project.id)===familyId&&d.conflict))return;
   if(!isAdmin())return toast("Admin access required.");
   const all=getProjectsForUser(ownerUsername,{includeDeleted:true}); let changed=false;
   const next=all.map(p=>{if(p.familyId===familyId&&p.deletedByUser){changed=true;return clearDeleted(p);}return p;});
@@ -2888,12 +2920,14 @@ function restoreFamily(familyId,ownerUsername){
   saveProjectsForUser(ownerUsername,next); refreshDashboardNav(); renderProjects(); toast("Project restored to the user workspace.");
 }
 function restoreVersion(projectId,ownerUsername){
+  if(!cloudProjectEditingReady(ownerUsername,projectId))return;
   if(!isAdmin())return toast("Admin access required.");
   const all=getProjectsForUser(ownerUsername,{includeDeleted:true}), idx=all.findIndex(p=>p.id===projectId); if(idx<0)return;
   if(!all[idx].deletedByUser)return toast("This version is not deleted.");
   const label=versionLabel(all[idx]); all[idx]=clearDeleted(all[idx]); saveProjectsForUser(ownerUsername,all); refreshDashboardNav(); renderProjects(); toast(`${label} restored to the user workspace.`);
 }
 function openNewProjectDialog() {
+  if(!cloudProjectEditingReady(state.user?.username))return;
   $("#newProjectName").value=""; $("#newClientName").value=""; $("#newProjectNumber").value=""; $("#newProjectOffice").value="fredonia"; $("#newProjectType").value="standard";
   const offices=getOfficeSettings();
   const tulsaConfigured=Boolean((offices.tulsa.address||"").trim()&&(offices.tulsa.phone||"").trim());
@@ -2902,11 +2936,13 @@ function openNewProjectDialog() {
 }
 function handleNewProject(e) {
   e.preventDefault(); if (e.submitter&&e.submitter.value==="cancel") { $("#newProjectDialog").close(); return; }
+  if(!cloudProjectEditingReady(state.user?.username))return;
   const name=$("#newProjectName").value.trim(); if (!name) return;
   const p=makeProject(name,$("#newClientName").value.trim(),$("#newProjectNumber").value.trim(),$("#newProjectOffice").value||"fredonia",$("#newProjectType").value||"standard"); state.currentProjectOwner=state.user.username; putProject(p,state.user.username); $("#newProjectDialog").close(); openProject(p.id,state.user.username);
 }
 function openProject(id, ownerUsername=state.user?.username) {
-  clearTimeout(state.saveTimer);
+  if(!cloudProjectEditingReady(ownerUsername,id))return;
+  clearTimeout(state.saveTimer);cloudFormDirty=false;
   state.editorReady=false;
   state.currentProjectId=id;
   state.currentProjectOwner=ownerUsername||state.user?.username;
@@ -3325,7 +3361,8 @@ function populateEditor(p) {
 }
 function collectEditorProject() {
   if(!state.editorReady)return null;
-  const p=getCurrentProject(); if(!p)return null;
+  const current=getCurrentProject(); if(!current)return null;
+  const p=cloneJson(current);
   const previousOffice=p.estimatingOffice||"fredonia";
   $$('[data-field]').forEach(el=>p[el.dataset.field]=el.value);
   if(!["fredonia","tulsa"].includes(p.estimatingOffice))p.estimatingOffice="fredonia";
@@ -3345,7 +3382,8 @@ function saveEditorProject() {
   const current=getCurrentProject();if(!current)return;
   if(current.locked||current.deletedByUser){setSaveStatus(current.deletedByUser?"Deleted · recovery copy":"Locked · read only");return;}
   const p=collectEditorProject();if(!p)return;
-  putProject(p,state.currentProjectOwner);
+  if(JSON.stringify(p)!==JSON.stringify(current))putProject(p,state.currentProjectOwner);
+  cloudFormDirty=false;renderCloudSaveStatus();
   $("#sidebarProjectName").textContent=p.projectName;
 }
 function activateTab(name) {
@@ -4388,7 +4426,7 @@ async function exportPdf(options={}) {
     const a=document.createElement('a');a.href=url;a.download=name;
     document.body.appendChild(a);a.click();a.remove();
   }finally{setTimeout(()=>URL.revokeObjectURL(url),60000);}
-  setSaveStatus("All changes saved");toast("PDF exported.");
+  setSaveStatus("");toast("PDF exported.");
 }
 
 function handleVersionDeleteRestore(){
@@ -4567,7 +4605,24 @@ $("#restoreBackupAuthBtn").addEventListener("click",triggerRestoreBackup);
 $("#downloadBackupBtn").addEventListener("click",downloadDataBackup);
 $("#restoreBackupBtn").addEventListener("click",triggerRestoreBackup);
 $("#backupFileInput").addEventListener("change",e=>restoreDataBackup(e.target.files?.[0]));
-$("#logoutBtn").addEventListener("click",async()=>{if(authBackendConfigured&&authClient){await authClient.auth.signOut();}else localStorage.removeItem(sessionKey());state.user=null;$("#userMenuPopover").classList.add('hidden');showAuth();});
+$("#logoutBtn").addEventListener("click",async()=>{
+  try{
+    flushCurrentProjectForms();
+    if(authBackendConfigured&&authClient){
+      if(cloudJournal?.ready)await flushCloudProjectQueue(undefined,{requireConfirmed:true});
+      if(cloudFormDirty||cloudJournal?.entries().length)throw new Error('Pending project changes are not confirmed. Retry or download the recovery drafts before signing out.');
+      await authClient.auth.signOut();
+    }else localStorage.removeItem(sessionKey());
+    state.user=null;$("#userMenuPopover").classList.add('hidden');showAuth();
+  }catch(err){toast(err?.message||'Could not complete sign-out safely.');}
+});
+$("#cloudSyncRetry")?.addEventListener('click',async()=>{
+  try{flushCurrentProjectForms();await flushCloudProjectQueue(undefined,{requireConfirmed:true});toast('Pending project changes confirmed in Supabase.');}
+  catch(err){toast(err?.message||'Project saves still pending.');}
+});
+$("#cloudSyncDownload")?.addEventListener('click',downloadPendingCloudDrafts);
+window.addEventListener('online',()=>{if(state.user&&cloudJournal?.ready)flushCloudProjectQueue().catch(console.error);});
+window.addEventListener('offline',renderCloudSaveStatus);
 $("#userMenuBtn").addEventListener("click",()=>$("#userMenuPopover").classList.toggle('hidden'));
 $("#adminPanelBtn").addEventListener("click",openAdminDialog);$("#adminPopoverBtn").addEventListener("click",()=>{$("#userMenuPopover").classList.add('hidden');openAdminDialog();});
 $("#closeAdminDialog").addEventListener("click",closeAdminDialog);$("#newDisclaimerBtn").addEventListener("click",newDisclaimer);$("#saveDisclaimerBtn").addEventListener("click",saveDisclaimerFromAdmin);$("#deleteDisclaimerBtn").addEventListener("click",deleteDisclaimerFromAdmin);$$('.admin-tab-btn').forEach(b=>b.addEventListener('click',()=>activateAdminTab(b.dataset.adminTab)));
@@ -4596,7 +4651,7 @@ $("#kickoffWideMapEnabled")?.addEventListener('change',()=>{saveKickoffInfoFromF
 $("#kickoffCloseMapEnabled")?.addEventListener('change',()=>{saveKickoffInfoFromForm();renderKickoffMapPreviews();});
 $("#kickoffStreetMapEnabled")?.addEventListener('change',()=>{saveKickoffInfoFromForm();renderKickoffMapPreviews();scheduleKickoffPdfPreview(220);});
 $$('[data-kickoff-info]').forEach(el=>{el.addEventListener('input',()=>scheduleKickoffSave());el.addEventListener('change',()=>{saveKickoffInfoFromForm();if(el.dataset.kickoffInfo==='projectLocation')renderKickoffMapPreviews();});});
-$("#backToDashboard").addEventListener("click",()=>{saveEditorProject();enterDashboard();});$("#sidebarBack").addEventListener("click",()=>{saveEditorProject();enterDashboard();});$("#kickoffBackBtn").addEventListener("click",()=>{saveKickoffInfoFromForm();if(document.querySelector('.kickoff-division-card'))collectKickoffDivisionsFromDom();enterDashboard();});$("#exportPdfBtn").addEventListener("click",exportPdf);$("#deleteProjectBtn").addEventListener("click",handleVersionDeleteRestore);
+$("#backToDashboard").addEventListener("click",()=>{saveEditorProject();enterDashboard();});$("#sidebarBack").addEventListener("click",()=>{saveEditorProject();enterDashboard();});$("#kickoffBackBtn").addEventListener("click",()=>{flushKickoffForm();enterDashboard();});$("#exportPdfBtn").addEventListener("click",exportPdf);$("#deleteProjectBtn").addEventListener("click",handleVersionDeleteRestore);
 $("#projectRecoveryBtn")?.addEventListener("click",openProjectRecoveryHistory);
 $("#closeProjectRecoveryDialog")?.addEventListener("click",()=>$("#projectRecoveryDialog")?.close());
 $("#cancelProjectRecoveryDialog")?.addEventListener("click",()=>$("#projectRecoveryDialog")?.close());
@@ -4645,6 +4700,9 @@ document.addEventListener('focusout',e=>{
   scheduleSave();updatePreview();
 });
 document.addEventListener('click',e=>{if(!e.target.closest('.project-card-actions'))$$('.project-menu').forEach(x=>x.classList.add('hidden'));});
-window.addEventListener('beforeunload',()=>{if(state.currentProjectId)saveEditorProject();if(state.currentKickoffProjectId){saveKickoffInfoFromForm();if(document.querySelector('.kickoff-division-card'))collectKickoffDivisionsFromDom();}});
+window.addEventListener('beforeunload',e=>{
+  if(cloudFormDirty){try{flushCurrentProjectForms();}catch(err){console.error('Could not capture pending edits before exit.',err);}}
+  if(cloudFormDirty||cloudJournal?.entries().length||cloudJournal?.flushing){e.preventDefault();e.returnValue='';}
+});
 
 readDataStore();initializeAuthentication();
