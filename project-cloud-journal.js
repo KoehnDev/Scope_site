@@ -10,7 +10,7 @@
   class ProjectJournal {
     constructor({storage,transport,makeId,changed=()=>{},normalize=x=>x}){
       Object.assign(this,{storage,transport,makeId,changed,normalize});
-      this.actor='';this.ready=false;this.loading=null;this.drafts=new Map();
+      this.writer=makeId();this.actor='';this.ready=false;this.loading=null;this.drafts=new Map();
       this.base=new Map();this.observed=new Map();this.io=Promise.resolve();
       this.flushing=null;this.storageError=false;this.loadError=false;
     }
@@ -35,6 +35,12 @@
     entries(owner){return [...this.drafts.values()].filter(d=>!owner||ownerKey(d.owner)===ownerKey(owner));}
     forProject(owner,id){return this.entries(owner).filter(d=>String(d.project.id)===String(id));}
     hasConflict(owner,id){return this.forProject(owner,id).some(d=>d.conflict);}
+    hasRecoveredDraft(owner,id){return this.forProject(owner,id).some(d=>d.writer!==this.writer);}
+    retainLegacy(owner,project,reason){
+      if(!project?.id||this.forProject(owner,project.id).length)return;
+      const d={key:this.makeId(),writer:this.writer,actor:this.actor,owner,project:clone(project),baseKind:'unknown',baseStamp:null,generation:1,conflict:true,reason};
+      this.drafts.set(d.key,d);this.persist(d);this.changed();
+    }
     remember(owner,projects){
       this.observed.set(ownerKey(owner),new Map((projects||[]).map(p=>[String(p.id),stable(p)])));
     }
@@ -53,7 +59,7 @@
     }
     remove(d){
       this.drafts.delete(d.key);
-      this.io=this.io.then(()=>this.storage.remove(d.key)).catch(err=>{this.storageError=true;console.error('Could not clear confirmed recovery draft.',err);this.changed();});
+      this.io=this.io.then(()=>this.storage.remove(d.key,d.generation)).catch(err=>{this.storageError=true;console.error('Could not clear confirmed recovery draft.',err);this.changed();});
       return this.io;
     }
     capture(owner,projects){
@@ -65,18 +71,18 @@
         if(old.get(id)===fingerprint)continue;
         const known=this.base.get(projectKey(owner,id));
         const prior=this.forProject(owner,id);
-        if(prior.length>1||prior.some(d=>d.conflict)){
+        if(prior.length>1||prior.some(d=>d.conflict||d.writer!==this.writer)){
           // Do not overwrite a retained conflicting draft. If the open editor
           // receives another edit, preserve it separately for manual recovery.
           if(!prior.some(d=>stable(d.project)===fingerprint)){
-            const conflict={key:this.makeId(),actor:this.actor,owner,project:clone(project),baseKind:'unknown',baseStamp:null,generation:1,conflict:true,reason:'Additional edit while a cloud conflict is unresolved.'};
+            const conflict={key:this.makeId(),writer:this.writer,actor:this.actor,owner,project:clone(project),baseKind:'unknown',baseStamp:null,generation:1,conflict:true,reason:'Additional edit while a cloud conflict is unresolved.'};
             this.drafts.set(conflict.key,conflict);this.persist(conflict);
           }
           continue;
         }
         const previous=prior[0];
         if(!previous&&known?.project===fingerprint)continue;
-        const d={key:previous?.key||this.makeId(),actor:this.actor,owner,project:clone(project),
+        const d={key:previous?.key||this.makeId(),writer:this.writer,actor:this.actor,owner,project:clone(project),
           baseKind:previous?.baseKind||(known&&old.get(id)===known.project?'existing':known||old.has(id)?'unknown':'new'),
           baseStamp:previous?.baseStamp??known?.stamp??null,
           generation:(previous?.generation||0)+1,conflict:false,reason:''};
@@ -156,7 +162,19 @@
         tx.oncomplete=()=>resolve(request.result);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||new Error('Recovery storage transaction aborted.'));
       });}finally{db.close();}
     };
-    return {list:actor=>transaction('readonly',s=>s.index('actor').getAll(actor)),put:d=>transaction('readwrite',s=>s.put(d)),remove:key=>transaction('readwrite',s=>s.delete(key))};
+    // Different tabs have distinct draft IDs. A late acknowledgement from
+    // an older tab must not erase or overwrite a newer journal generation.
+    const conditional=async(key,apply)=>{
+      const db=await open();
+      try{return await new Promise((resolve,reject)=>{
+        const tx=db.transaction('drafts','readwrite'),store=tx.objectStore('drafts'),get=store.get(key);
+        get.onsuccess=()=>apply(store,get.result);
+        tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||new Error('Recovery journal transaction aborted.'));
+      });}finally{db.close();}
+    };
+    return {list:actor=>transaction('readonly',s=>s.index('actor').getAll(actor)),
+      put:d=>conditional(d.key,(store,old)=>{if(!old||old.generation<=d.generation)store.put(d);}),
+      remove:(key,generation)=>conditional(key,(store,old)=>{if(old&&old.generation===generation)store.delete(key);})};
   }
   // Conditional writes use the database's own updated_at trigger, not the
   // computer clock. No upsert is used for existing records.
