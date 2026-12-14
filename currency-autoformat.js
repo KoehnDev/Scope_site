@@ -123,9 +123,9 @@
 })();
 
 (() => {
-  if (!document.querySelector('script[data-archive-tombstone-fix]')) {
+  if (!window.ScopeProjectJournal && !document.querySelector('script[data-archive-tombstone-fix]')) {
     const script = document.createElement('script');
-    script.src = 'archive-tombstone-fix.js?v=20260911-1';
+    script.src = 'archive-tombstone-fix.js?v=20261214-3';
     script.async = false;
     script.dataset.archiveTombstoneFix = 'true';
     script.onerror = () => console.error('Durable archive tombstone protection failed to load.');
