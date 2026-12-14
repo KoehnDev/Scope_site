@@ -119,7 +119,7 @@
     rememberIfMissing(owner,projects){if(!this.observed.has(ownerKey(owner)))this.remember(owner,projects);}
     noteCloud(owner,project,stamp){
       if(!stamp||!project?.id)return;
-      this.base.set(projectKey(owner,project.id),{stamp,project:stable(this.normalize(clone(project),owner))});
+      this.base.set(projectKey(owner,project.id),{stamp,raw:clone(project),project:stable(this.normalize(clone(project),owner))});
     }
     forgetFamily(owner,familyId,projects){
       for(const p of projects||[])if((p.familyId||p.id)===familyId)this.base.delete(projectKey(owner,p.id));
