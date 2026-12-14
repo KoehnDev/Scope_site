@@ -808,3 +808,10 @@ body { min-height: 100%; overflow-y: auto; }
 
 /* Highlight the newly created independent project card after Duplicate. */
 .project-card.duplicate-created { outline:2px solid var(--orange); outline-offset:2px; }
+
+/* Project cloud status is distinct from PDF/export and editor status. */
+.cloud-save-status { display:inline-flex; align-items:center; font-weight:600; font-size:11px; line-height:1.25; white-space:normal; max-width:225px; padding:4px 8px; border:1px solid #c9ced3; border-radius:5px; color:#525b65; background:#f4f5f6; }
+.cloud-save-status[data-status="success"] { color:#17633a; border-color:#b7d8c4; background:#edf7ef; }
+.cloud-save-status[data-status="warning"] { color:#875800; border-color:#e1c77f; background:#fff7e6; }
+.cloud-save-status[data-status="error"] { color:#a62323; border-color:#e0b3b3; background:#fff0f0; }
+@media(max-width:900px){.cloud-save-status {display:inline-flex;max-width:150px;} .topbar-actions{flex-wrap:wrap;justify-content:flex-end;gap:5px;}}
