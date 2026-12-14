@@ -447,17 +447,16 @@ async function uploadQuoteAssetToCloud(record,{skipProjectSync=false,archiveOwne
   const familyId=String(record.familyId||"");
   const ext=assetFileExtension(record.mime);
   const storagePath=`${ownerId}/${safeFilePart(familyId)}/${safeFilePart(record.key)}.${ext}`;
-  const {error:uploadError}=await authClient.storage.from(CLOUD_ASSET_BUCKET).upload(storagePath,record.blob,{contentType:record.mime||record.blob.type||"image/jpeg",upsert:true,cacheControl:"3600"});
+  const {data:uploaded,error:uploadError}=await authClient.storage.from(CLOUD_ASSET_BUCKET).upload(storagePath,record.blob,{contentType:record.mime||record.blob.type||"image/jpeg",upsert:true,cacheControl:"3600"});
   if(uploadError)throw uploadError;
+  if(uploaded?.path!==storagePath)throw new Error('Attachment storage upload was not confirmed. Keep the source file and retry.');
   const metadata={quoteId:record.quoteId||null,divisionId:record.divisionId||null,assetType:record.assetType||null,pageIndex:Number.isFinite(record.pageIndex)?record.pageIndex:null,width:record.width||null,height:record.height||null,createdAt:record.createdAt||nowIso()};
   const row={project_id:familyId,owner_id:ownerId,asset_key:record.key,family_id:familyId,asset_kind:record.assetType==="divisionImage"?"division_image":"quote_page",storage_path:storagePath,file_name:record.name||"",mime_type:record.mime||record.blob.type||"application/octet-stream",byte_size:record.blob.size||null,metadata};
-  const {error:metaError}=await authClient.from('project_assets').upsert(row,{onConflict:'owner_id,asset_key'});
-  if(metaError){
-    // An archive may reference an existing stored object. Never remove that
-    // object just because its metadata write failed during a restore.
-    if(!archiveOwner)await authClient.storage.from(CLOUD_ASSET_BUCKET).remove([storagePath]).catch(()=>{});
-    throw metaError;
-  }
+  const {data:confirmed,error:metaError}=await authClient.from('project_assets').upsert(row,{onConflict:'owner_id,asset_key'}).select('owner_id,asset_key,storage_path,byte_size').single();
+  // Keep the stored object and local recovery copy if metadata confirmation
+  // fails. Deleting the path here could destroy an already-referenced image.
+  if(metaError)throw metaError;
+  if(confirmed?.owner_id!==ownerId||confirmed.asset_key!==record.key||confirmed.storage_path!==storagePath||Number(confirmed.byte_size)!==Number(row.byte_size))throw new Error('Attachment metadata was not confirmed. Keep the source file and retry.');
   return true;
 }
 async function downloadQuoteAssetFromCloud(key){
@@ -488,7 +487,7 @@ async function migrateLocalAssetsToCloud(){
   const cloudKeys=new Set((cloudRows||[]).map(r=>r.asset_key));
   const missing=localAssets.filter(a=>a?.key&&!cloudKeys.has(a.key));
   for(const asset of missing){
-    try{await uploadQuoteAssetToCloud(asset);cloudKeys.add(asset.key);}
+    try{if(await uploadQuoteAssetToCloud(asset))cloudKeys.add(asset.key);}
     catch(err){console.error(`Could not migrate local kickoff asset ${asset.key} to cloud.`,err);}
   }
 }
@@ -1248,7 +1247,9 @@ async function loadCloudWorkspace(){
       if(!profile)return null;
       const base=cloudJournal.base.get(JSON.stringify([ownerKey(profile.email),String(row.id)]));
       if(!base||base.stamp!==row.updated_at)return null;
-      try{return {...row,project_data:JSON.parse(base.project)};}catch{return null;}
+      // Cache the original verified payload, not a version normalized with
+      // this browser's current defaults. Future releases can migrate it again.
+      return base.raw?{...row,project_data:cloneJson(base.raw)}:null;
     };
     let rows;
     if(window.ScopeWorkspaceCache){
