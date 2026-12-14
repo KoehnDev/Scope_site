@@ -68,7 +68,7 @@
   // Load currency auto-formatting for proposal and kickoff monetary fields.
   if (!document.querySelector('script[data-currency-autoformat]')) {
     const script = document.createElement('script');
-    script.src = 'currency-autoformat.js?v=20260921-2';
+    script.src = 'currency-autoformat.js?v=20261214-3';
     script.async = false;
     script.dataset.currencyAutoformat = 'true';
     script.onerror = () => console.error('Currency auto-formatting failed to load.');
@@ -93,7 +93,7 @@
   // overrides cloud merge + archive/import functions and leaves proposal data intact.
   if (!document.querySelector('script[data-archive-sync-fix]')) {
     const script = document.createElement('script');
-    script.src = 'archive-sync-fix.js?v=20260828-1';
+    script.src = 'archive-sync-fix.js?v=20261214-3';
     script.async = false;
     script.dataset.archiveSyncFix = 'true';
     script.onerror = () => console.error('Archive sync stability patch failed to load.');
