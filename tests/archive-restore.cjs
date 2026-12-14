@@ -26,7 +26,8 @@ async function run(api,archiveSource){
     for(const d of drafts)journal.retainLegacy(owner,d,'prior retained conflict');await journal.io;
     const state={user:{id:actor,username:owner},dashboardMode:'active'},data={projects:{[owner]:clone(local)}};
     const env={cloudProjectEditingReady:()=>true,state,cloudJournal:journal,renderCloudSaveStatus:()=>{},
-      readKoehnArchiveFile:async file=>clone(file),isAdmin:()=>false,getUserRecord:()=>null,nowIso:()=> '2026-12-14T15:00:00Z',normalizeProject:normalize,cloneJson:clone,
+      authClient:{from:()=>({select:()=>({in:async(_key,ids)=>({data:[...cloud.values()].filter(r=>ids.includes(r.id)).map(clone),error:null})})})},
+      readKoehnArchiveFile:async file=>clone(file),isAdmin:()=>false,getUserRecord:()=>null,getAllUsers:()=>[],nowIso:()=> '2026-12-14T15:00:00Z',normalizeProject:normalize,cloneJson:clone,
       resolveCloudOwnerId:async()=> 'owner-id',cloudFamilyRows:async(o,f)=>[...cloud.values()].filter(r=>r.family_id===f).map(clone),
       getProjectsForUser:()=>clone(data.projects[owner]||[]),confirm:msg=>{prompts.push(msg);return true;},getDisclaimers:()=>[],saveDisclaimers:()=>{},
       verifyCloudImport:async(o,f,expected)=>{verified++;const rows=[...cloud.values()].filter(r=>r.family_id===f);for(const p of expected){assert(stable(normalize(clone(rows.find(r=>r.id===p.id)?.project_data),o))===stable(normalize(clone(p),o)),'readback mismatch');}return rows.map(clone);},
