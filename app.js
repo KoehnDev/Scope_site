@@ -114,6 +114,12 @@ function recordCloudProjectConfirmation(owner,project,stamp){
 }
 async function flushCloudProjectQueue(owner,{requireConfirmed=false}={}){
   if(!authBackendConfigured)return true;
+  // Do not race a dashboard's in-flight authoritative read. The completed
+  // workspace load reschedules its pending drafts.
+  if(cloudWorkspacePromise&&!cloudWorkspaceVerified){
+    if(requireConfirmed)throw new Error('Cloud workspace is being refreshed. Retry when it is ready.');
+    return false;
+  }
   if(!cloudJournal?.ready||cloudJournal.actor!==state.user?.id){
     if(requireConfirmed)throw new Error('Cloud recovery queue is not ready.');
     return false;
